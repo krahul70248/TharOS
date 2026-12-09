@@ -31,8 +31,15 @@ CREATE_NO_WINDOW = 0x08000000
 
 def pythonw() -> str:
     exe = Path(sys.executable)
-    cand = exe.with_name("pythonw.exe")
+    cand = Path(sys.base_prefix) / "pythonw.exe"
     return str(cand if cand.exists() else exe)
+
+
+def launcher(kind: str) -> str:
+    """TharOS's own copy of pythonw.exe (scripts/make_exe.py), so Task Manager says "TharOS" or
+    "TharOS Bot" instead of "Python". Falls back to pythonw.exe if it hasn't been built."""
+    exe = Path(sys.base_prefix) / ("TharOS Bot.exe" if kind == "bot" else "TharOS.exe")
+    return str(exe) if exe.exists() else pythonw()
 
 
 # --------------------------------------------------------------------------- running TharOS
@@ -54,7 +61,7 @@ def status() -> dict:
 def start() -> None:
     if status()["state"] != "stopped":
         return
-    subprocess.Popen([pythonw(), str(BOT_SCRIPT)], cwd=str(ROOT), creationflags=DETACHED, close_fds=True)
+    subprocess.Popen([launcher("bot"), str(BOT_SCRIPT)], cwd=str(ROOT), creationflags=DETACHED, close_fds=True)
 
 
 def _kill_legacy() -> None:
@@ -91,7 +98,7 @@ def restart() -> None:
 # --------------------------------------------------------------------------- Start with Windows
 
 def tray_command(*args: str) -> str:
-    return " ".join([f'"{pythonw()}"', f'"{TRAY_SCRIPT}"', *args])
+    return " ".join([f'"{launcher("tray")}"', f'"{TRAY_SCRIPT}"', *args])
 
 
 def autostart_enabled() -> bool:
@@ -121,7 +128,7 @@ def open_path(path: Path | str) -> None:
 
 
 def open_settings() -> None:
-    subprocess.Popen([pythonw(), str(SETTINGS_SCRIPT)], cwd=str(ROOT), creationflags=DETACHED, close_fds=True)
+    subprocess.Popen([launcher("tray"), str(SETTINGS_SCRIPT)], cwd=str(ROOT), creationflags=DETACHED, close_fds=True)
 
 
 def set_app_id() -> None:

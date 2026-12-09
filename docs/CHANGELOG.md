@@ -8,6 +8,7 @@
 - **The start folder and the projects folder default to the TharOS folder**, worked out automatically (empty `DEFAULT_CWD` / `PROJECTS_ROOT`), instead of a fixed `D:/Projects`. The settings window shows the path; saving it unchanged keeps it automatic.
 - Fix: "🕒 Queued (position 1). Claude is still busy" appeared for a job that started at once. `enqueue()` kept the queue list itself as its "busy" flag, and adding the new job made it true.
 - Fix: a TharOS job is finished when Claude reports its result, not when its output pipe closes. A program the job started (a dev server, an app) inherits that pipe, which could hold the reply and keep TharOS "busy" until the 2-hour timeout.
+- **Task Manager shows "TharOS" and "TharOS Bot", not "Python".** The installer builds two launchers (`scripts/make_exe.py`): copies of `pythonw.exe` in Python's folder with TharOS's name, version and icon (Python's code signature removed). The tray and settings run on `TharOS.exe`, the supervisor and bot on `TharOS Bot.exe`. Without them TharOS still runs on `pythonw.exe`.
 - **Logo**: a dark tile with an amber "T_" prompt (`assets/`): app icon, tray icons, and a 640 px opaque Telegram bot picture (`assets/botpic.png`, set it with @BotFather `/setuserpic`). Drawn by `scripts/make_icons.py`.
 
 ## 1.5.0: 2026-12-09

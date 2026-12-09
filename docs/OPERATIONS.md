@@ -23,6 +23,7 @@
 - Tray right-click: Start / Stop / Restart. Stop is clean: the bot says "stopped from the PC" and exits; if it hangs, the supervisor kills it after 10 s.
 - "Running (restart to finish updating)" in the tray means a TharOS started before 1.6.0 is running: it works, but the tray can only stop it by force. Restart it once.
 - Settings are saved to `.env` (comments kept); a running TharOS needs a restart to use them (the window offers one).
+- Task Manager lists TharOS as **TharOS** (tray, settings) and **TharOS Bot** (supervisor, bot). Those are launchers in Python's folder built by `scripts/make_exe.py`. After updating Python, run `setup.cmd` again to rebuild them; until then TharOS falls back to `pythonw.exe` and shows as Python.
 - Redraw the logo: `python scripts\make_icons.py` (needs Pillow; only at design time).
 
 ## Controlling running Claude terminals (`/live`, `/takeit`)

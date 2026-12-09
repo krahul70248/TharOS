@@ -26,6 +26,7 @@ Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'TharOS.lnk') 
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'TharOS Bot.lnk') -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'TharOS' -ErrorAction SilentlyContinue
 if ($py) { & $py "$root\scripts\install_hooks.py" --remove | Out-Null }
+if ($py) { & $py "$root\scripts\make_exe.py" --remove | Out-Null }
 Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TharOS' -Recurse -Force -ErrorAction SilentlyContinue
 
 if (-not $Quiet) {

@@ -50,6 +50,7 @@ Telegram after code changes.
 | `tharos_bot.py` | Daemon: supervisor + Telegram long-polling bot + Claude job runner |
 | `tharos_tray.pyw`, `tharos_settings.pyw`, `tharos/app.py` | Tray icon, settings window, and their start/stop/autostart/.env helpers |
 | `tharos/control.py` | Local control channel (status / stop / restart) on the bot's and supervisor's lock ports |
+| `scripts/make_exe.py` | Builds `TharOS.exe` / `TharOS Bot.exe` (renamed pythonw.exe with TharOS's name and icon) so Task Manager shows TharOS |
 | `setup.cmd`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/install_hooks.py` | Installer, uninstaller, Claude Code hook registration |
 | `assets/`, `scripts/make_icons.py` | Logo: app and tray icons, Telegram bot picture (regenerate with Pillow) |
 | `tharos_notify.py` | CLI any script/Claude session can use to message you or send files |

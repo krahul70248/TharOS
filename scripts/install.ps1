@@ -39,6 +39,11 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'tharos_tra
 $oldLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'TharOS Bot.lnk'
 if (Test-Path $oldLnk) { Remove-Item $oldLnk -Force; Say "  Removed the old Startup shortcut" }
 
+# 3b. TharOS's own launchers (copies of pythonw.exe named TharOS), so Task Manager says TharOS
+& $py "$root\scripts\make_exe.py"
+$trayExe = Join-Path (Split-Path $py) 'TharOS.exe'
+if (Test-Path $trayExe) { $pyw = $trayExe }
+
 # 4. Settings file
 if (-not (Test-Path "$root\.env")) { Copy-Item "$root\.env.example" "$root\.env"; Say "  Created .env (fill it in the settings window)" }
 
@@ -46,7 +51,7 @@ if (-not (Test-Path "$root\.env")) { Copy-Item "$root\.env.example" "$root\.env"
 $programs = [Environment]::GetFolderPath('Programs')
 $sh = New-Object -ComObject WScript.Shell
 $lnk = $sh.CreateShortcut((Join-Path $programs 'TharOS.lnk'))
-$lnk.TargetPath = $pyw
+$lnk.TargetPath = $pyw                    # TharOS.exe when the launcher could be built
 $lnk.Arguments = "`"$root\tharos_tray.pyw`""
 $lnk.WorkingDirectory = $root
 $lnk.IconLocation = "$root\assets\tharos.ico,0"
