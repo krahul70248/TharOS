@@ -4,6 +4,8 @@
 - **Questions arrive as Telegram polls.** When the session you control with `/takeit` asks with Claude Code's question tool (AskUserQuestion), a `PreToolUse` hook sends each question as a poll and hands your tap back as the answer, so nothing waits in the terminal. Sessions at the desk keep the normal question UI. Unanswered for 55 minutes, the tool is declined with a note to carry on or explain.
 - TharOS jobs ask the same way with the new `tharos_ask.py` (headless `claude -p` has no question tool). It waits for your answer and prints it; jobs may wait up to an hour (`BASH_MAX_TIMEOUT_MS`).
 - Every poll has "✍️ Other (type it)", and while a question is open you can also just type the answer. Several-choice questions become multiple-answer polls. Option descriptions appear in a short message above the poll. Answered polls are closed, so the chat shows the choice.
+- Cleaner polls: each question is one poll with who's asking and the topic in it ("❓ Documents · Series"). The separate intro message is gone. Option descriptions are only shown when they say something (not "Option A" or the label again). While a controlled session waits on your answer, its progress line says "❓ Waiting for your answer".
+- TharOS jobs on this PC run on Sonnet 5.5 at medium effort (`CLAUDE_MODEL=claude-sonnet-5-5`, `CLAUDE_EFFORT=medium`). These are `claude -p` flags for TharOS jobs only; other Claude sessions and your Claude Code defaults are unchanged. The settings window lists the full model names.
 - `scripts/install_hooks.py` registers the `PreToolUse` hook (matcher `AskUserQuestion`, 3600 s timeout). Run `setup.cmd` again, or the script, on other PCs.
 
 ## 1.6.0: 2026-12-09

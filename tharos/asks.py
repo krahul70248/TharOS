@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -74,6 +75,19 @@ def prune(days: float = 7) -> None:
             pass
 
 
+_FILLER = re.compile(r"^(option|choice|answer)\s*[a-z0-9]{1,2}\.?$", re.I)
+
+
+def useful_note(o: dict) -> bool:
+    """An option description worth showing: not empty, not "Option A", not just the label again."""
+    d = " ".join(str(o.get("description") or "").split())
+    label = str(o.get("label") or "").strip().lower()
+    if not d or _FILLER.match(d):
+        return False
+    low = d.lower().rstrip(".")
+    return low not in (label, f"choose {label}", f"select {label}", f"pick {label}")
+
+
 def ask(questions: list[dict], source: dict | None = None, who: str = "", timeout: float = 3600,
         poll_every: float = 1.0) -> dict[str, str] | None:
     """Ask the owner. questions: [{"question", "header"?, "options": [{"label", "description"?}] or
@@ -89,17 +103,18 @@ def ask(questions: list[dict], source: dict | None = None, who: str = "", timeou
         opts = [(o if isinstance(o, dict) else {"label": str(o)}) for o in q.get("options") or []]
         opts = opts[: MAX_OPTIONS - 1]
         labels = [_clip(o.get("label", "?"), OPT_MAX) for o in opts] + [OTHER]
-        notes = [f"<b>{esc(o.get('label', ''))}</b>: {esc(o['description'])}" for o in opts if o.get("description")]
-        head = f"❓ <b>{esc(who)}</b> asks" if who else "❓ <b>Question</b>"
-        intro = head + (f" · {esc(q['header'])}" if q.get("header") else "")
-        if notes:
-            intro += "\n" + "\n".join(f"• {n}" for n in notes)
-        intro += "\n<i>Tap an answer below, or just type one.</i>"
-        intro_msg = bot.call("sendMessage", {"chat_id": cfg.owner_id, "text": intro, "parse_mode": "HTML",
-                                             "disable_web_page_preview": True})
+        notes = [f"<b>{esc(o.get('label', ''))}</b>: {esc(o['description'])}" for o in opts if useful_note(o)]
+        # Who's asking and the topic go into the poll itself: one message per question, no clutter.
+        tag = " · ".join(x for x in (who, q.get("header")) if x)
+        title = f"❓ {tag}\n" if tag else "❓ "
+        intro_msg = None
+        if notes:                              # only when the options carry real explanations
+            intro_msg = bot.call("sendMessage", {"chat_id": cfg.owner_id, "parse_mode": "HTML",
+                                                 "text": "\n".join(f"• {n}" for n in notes),
+                                                 "disable_web_page_preview": True})
         multi = bool(q.get("multiSelect"))
         msg = bot.call("sendPoll", {
-            "chat_id": cfg.owner_id, "question": _clip(q.get("question", "?"), Q_MAX),
+            "chat_id": cfg.owner_id, "question": _clip(title + q.get("question", "?"), Q_MAX).replace(" \n", "\n"),
             "options": [{"text": t} for t in labels], "is_anonymous": False,
             "allows_multiple_answers": multi})
         poll_id = msg["poll"]["id"]
@@ -107,7 +122,7 @@ def ask(questions: list[dict], source: dict | None = None, who: str = "", timeou
                "labels": labels, "other": len(labels) - 1, "multi": multi, "who": who, "source": source,
                "asked": time.time(), "answer": None}
         write(rec)
-        ledger.record([intro_msg["message_id"], msg["message_id"]], "out", source,
+        ledger.record([m["message_id"] for m in (intro_msg, msg) if m], "out", source,
                       f"{q.get('question', '?')}\nOptions: " + " / ".join(labels[:-1]),
                       extra={"poll_id": poll_id})
         pending[poll_id] = rec

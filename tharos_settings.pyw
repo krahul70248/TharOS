@@ -23,7 +23,7 @@ from tharos.config import PERMISSION_MODES  # noqa: E402
 
 TITLE = "TharOS Settings"
 AMBER, INK, MUTED, GREEN, RED = "#d97706", "#111827", "#6b7280", "#16a34a", "#9ca3af"
-MODELS = ("", "opus", "sonnet", "haiku")
+MODELS = ("", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "sonnet", "opus", "haiku")
 # Folder settings that default to the TharOS folder when empty (see tharos/config.py).
 AUTO_FOLDER = {"DEFAULT_CWD": app.ROOT.as_posix(), "PROJECTS_ROOT": app.ROOT.as_posix()}
 
@@ -145,7 +145,7 @@ class Settings:
             v = tk.StringVar(value=self.env.get(key, ""))
             self.vars[key] = v
             ttk.Combobox(row, textvariable=v, values=vals, width=12).pack(side="left", padx=(0, 6))
-        ttk.Label(row, text="empty = your Claude Code default", style="Hint.TLabel").pack(side="left")
+        ttk.Label(row, text="TharOS jobs only · empty = Claude Code default", style="Hint.TLabel").pack(side="left")
         r += 1
 
         r = self.section(outer, r, "This PC")

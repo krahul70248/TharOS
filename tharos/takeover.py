@@ -102,6 +102,8 @@ class TakeOver:
 
     def _render(self, headline: str = "⏳ Working") -> str:
         t = self.turn or {}
+        if t.get("asking") and headline == "⏳ Working":
+            headline = "❓ Waiting for your answer (poll below)"
         lines = [f"{headline} · {fmt_duration(time.time() - t.get('started', time.time()))} · {t.get('steps', 0)} steps"]
         if t.get("last_tool"):
             lines.append(f"🔧 {esc(t['last_tool'])}")
@@ -126,6 +128,8 @@ class TakeOver:
 
     # ---- transcript events
     def _handle(self, e: dict) -> None:
+        if self.turn and self.turn.get("asking") and e.get("type") in ("user", "assistant"):
+            self.turn["asking"] = False        # answered: the tool result (or Claude) moved on
         if self.pending_prompt and e.get("type") in ("user", "assistant"):
             self.pending_prompt = None         # the tool ran or Claude moved on: the prompt was answered
         prompt = cs._prompt_text(e)
@@ -150,6 +154,7 @@ class TakeOver:
         t = self.turn
         for b in blocks:
             if b.get("type") == "tool_use":
+                t["asking"] = b.get("name") == "AskUserQuestion"    # its polls are on Telegram (tharos/asks.py)
                 t["steps"] += 1
                 t["last_tool"] = summarize_tool(b.get("name", "?"), b.get("input"))
                 t["final"] = []
