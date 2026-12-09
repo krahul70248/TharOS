@@ -71,8 +71,9 @@ def load_config() -> Config:
     return Config(
         token=token,
         owner_id=int(owner) if owner.lstrip("-").isdigit() else None,
-        default_cwd=env.get("DEFAULT_CWD", "D:/Projects"),
-        projects_root=env.get("PROJECTS_ROOT", "D:/Projects"),
+        # Empty = the TharOS folder, worked out at start, so it follows the folder if it moves.
+        default_cwd=env.get("DEFAULT_CWD") or ROOT.as_posix(),
+        projects_root=env.get("PROJECTS_ROOT") or ROOT.as_posix(),
         permission_mode=env.get("PERMISSION_MODE", "auto"),
         model=env.get("CLAUDE_MODEL", ""),
         effort=env.get("CLAUDE_EFFORT", ""),

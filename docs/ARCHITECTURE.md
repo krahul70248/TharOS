@@ -32,6 +32,18 @@
      └─ spawns detached `pythonw tharos_notify.py` (never blocks Claude)
 ```
 
+## Desktop side
+
+```
+ tharos_tray.pyw (tray icon, ~13 MB) ──┐                ┌── tharos_settings.pyw (tkinter, only while open)
+                                       └─ tharos/app.py ┘
+          status / stop / restart over 127.0.0.1 (tharos/control.py)
+              ├─ :47630 supervisor  (stop: forwards to the bot, kills it after 10 s if it doesn't exit)
+              └─ :47631 bot         (status JSON; stop/restart = exit 10/3, forced after 4 s)
+ Installed per user by setup.cmd → scripts/install.ps1: Start menu shortcut, HKCU Run "TharOS"
+ (tray --autostart), HKCU Uninstall\TharOS (Apps & Features), Claude Code hooks.
+```
+
 ## Key decisions
 
 - **Headless `claude -p` per message, resumed by session id.** Works with no terminal open, survives reboots, and each job is killable (`taskkill /T`). The session id is fixed up front (`--session-id`) so `/sessions` and `/resume` can address it.
@@ -42,7 +54,9 @@
 - **Every message has a recorded source** (`state/ledger.jsonl`, `tharos/ledger.py`). Several processes append to it (the bot, `tharos_notify.py` from sessions and the hook), one short line per write. A reply is understood by looking the replied-to message id up there; a session's own sends are identified by walking up to its `claude.exe` and reading the hook registry.
 - **Routing is explicit.** While a session is controlled, plain messages are typed into it and only `/thar` reaches TharOS. The earlier model-based router (1.3.0) guessed wrong at times, so it was removed. Each typed message ends with `TAKE_BRIEF`, so sessions that never got the SessionStart brief still send screenshots and files through `tharos_notify.py`.
 - **History is kept forever and searched, not stuffed into the prompt** (`tharos/history.py`). The ledger is the append-only write log; an incremental FTS5 index (Porter stemming, BM25 with a mild recency boost) sits beside it, and big ledgers are moved to archives rather than trimmed. A TharOS job gets the recent chat plus the top keyword matches with their neighbours, capped at about 7,000 characters, and then searches more itself with `tharos_history.py`. This is how Claude Code works too: agentic keyword search, no embeddings. It costs milliseconds and no model. Embeddings could be added later as a re-ranker if keyword recall falls short.
-- **The standard library only.** No pip installs are needed. `psutil` is optional.
+- **The standard library only.** No pip installs are needed. `psutil` is optional. Pillow is used only by `scripts/make_icons.py` to redraw the logo; the `.ico`/`.png` files are committed.
+- **The tray is a controller, not a host.** It talks Win32 directly (`Shell_NotifyIconW` through ctypes) and only polls the control ports, so it costs little and closing it never stops the bot. The control channel reuses the single-instance lock sockets, so no new port or file is needed and only localhost can reach it.
+- **Installed in place, per user.** TharOS runs from its folder (the hooks, the session brief and the code all point there), so the installer only registers it with Windows. No admin rights are needed, and a re-run repairs it. Uninstall leaves the folder and its data.
 - **Permission mode `auto` by default.** Claude's classifier approves routine actions. `/mode bypassPermissions` turns on full remote control when you need it.
 
 ## State files (`state/`, git-ignored)

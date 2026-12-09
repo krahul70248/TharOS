@@ -18,6 +18,13 @@
 - `/screenshot` needs an unlocked desktop session. A locked screen gives a black image.
 - `/camera` uses ffmpeg (DirectShow), which must be on `PATH`. It defaults to the first non-virtual camera; `/camera list` shows the others. It waits 1.5 s for auto-exposure, so a capture takes ~4 s, and the webcam light turns on while it runs. If another app (Teams, Zoom, OBS) holds the camera, the capture fails with the ffmpeg error. Very dark photos get a "lights off or camera covered?" note.
 
+## Desktop app (tray, settings, install)
+- Install, repair or update: double-click `setup.cmd`. Uninstall: Settings > Apps > TharOS, or `scripts\uninstall.ps1`. The folder and its data stay.
+- Tray right-click: Start / Stop / Restart. Stop is clean: the bot says "stopped from the PC" and exits; if it hangs, the supervisor kills it after 10 s.
+- "Running (restart to finish updating)" in the tray means a TharOS started before 1.6.0 is running: it works, but the tray can only stop it by force. Restart it once.
+- Settings are saved to `.env` (comments kept); a running TharOS needs a restart to use them (the window offers one).
+- Redraw the logo: `python scripts\make_icons.py` (needs Pillow; only at design time).
+
 ## Controlling running Claude terminals (`/live`, `/takeit`)
 - Sessions appear in `/live` as soon as Claude Code starts (SessionStart hook). Sessions opened before the hooks were installed are found by a process scan and matched to the newest transcript in their folder; they get an exact match after their next turn.
 - Only real terminals can be taken over (VS Code terminal, Windows Terminal, cmd, PowerShell). The VS Code Claude *chat panel* and headless `claude -p` runs are not listed.
@@ -49,7 +56,7 @@
 ## Settings (`.env`)
 | Key | Default | Meaning |
 |---|---|---|
-| `DEFAULT_CWD` / `PROJECTS_ROOT` | `D:/Projects` | Start folder / folder `/projects` lists |
+| `DEFAULT_CWD` / `PROJECTS_ROOT` | the TharOS folder (when empty) | Start folder / folder `/projects` lists |
 | `PERMISSION_MODE` | `auto` | Default for jobs (`/mode` overrides at runtime) |
 | `CLAUDE_MODEL`, `CLAUDE_EFFORT` | empty | Empty = your normal Claude Code settings |
 | `JOB_TIMEOUT_MIN` | 120 | Kill runaway jobs |

@@ -98,6 +98,15 @@ class ClaudeJob:
             cmd += ["--effort", self.effort]
         return cmd
 
+    def _drain(self):
+        """Keep reading (and dropping) stdout until it closes, so a program still holding the pipe
+        never blocks on a full pipe."""
+        try:
+            for _ in self.proc.stdout:
+                pass
+        except (OSError, ValueError):
+            pass
+
     def _read_stderr(self):
         assert self.proc and self.proc.stderr
         for raw in self.proc.stderr:
@@ -126,7 +135,15 @@ class ClaudeJob:
                 self._handle(json.loads(line))
             except (json.JSONDecodeError, AttributeError, TypeError):
                 continue
-        self.proc.wait()
+            if self.progress.result is not None:
+                # Done. Don't wait for the pipe to close: a program the job started (a dev server, an
+                # app) inherits it and can keep it open for hours, holding the reply and the queue.
+                break
+        try:
+            self.proc.wait(timeout=20 if self.progress.result is not None else None)
+        except subprocess.TimeoutExpired:
+            pass                               # claude.exe is still shutting down; the answer is in
+        threading.Thread(target=self._drain, daemon=True).start()
         err_thread.join(timeout=2)
         if self.progress.result is None and not self.killed:
             tail = "\n".join(self.stderr_lines[-15:])

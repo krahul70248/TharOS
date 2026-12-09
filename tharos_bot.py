@@ -28,6 +28,8 @@ sys.path.insert(0, str(ROOT))
 
 from tharos import __version__  # noqa: E402
 from tharos import claude_sessions as cs  # noqa: E402
+from tharos import control  # noqa: E402
+from tharos.control import LOCK_PORT_BOT, LOCK_PORT_SUPERVISOR  # noqa: E402
 from tharos import history  # noqa: E402
 from tharos import ledger  # noqa: E402
 from tharos import live  # noqa: E402
@@ -42,7 +44,6 @@ from tharos.state import State  # noqa: E402
 from tharos.telegram_api import Bot, TelegramError  # noqa: E402
 
 EXIT_RESTART, EXIT_SHUTDOWN = 3, 10
-LOCK_PORT_SUPERVISOR, LOCK_PORT_BOT = 47630, 47631
 CREATE_NO_WINDOW = 0x08000000
 log = logging.getLogger("tharos")
 
@@ -609,7 +610,7 @@ class TharOS:
             prompt += "\n\n[Files sent from Telegram, saved on this PC:]\n" + "\n".join(f"- {p}" for p in attach)
             self.state.set(pending_files=[])
         item = {"prompt": prompt, "mid": mid, "queued": time.time()}
-        busy = self.current is not None or self.pending
+        busy = self.current is not None or bool(self.pending)   # a bool: the list itself grows below
         self.pending.append(item)
         self.jobs.put(item)
         if busy:
@@ -1069,6 +1070,32 @@ class TharOS:
             self.current.kill()
         self.stop_event.set()
 
+    # ---- local control (tharos/control.py): the tray icon and the settings window
+    def control(self, cmd: str) -> dict:
+        if cmd == "status":
+            return {"role": "bot", "version": __version__, "pid": os.getpid(), "ppid": os.getppid(),
+                    "uptime": round(time.time() - self.started), "busy": self.current is not None,
+                    "queued": len(self.pending), "take": self.take.s.project if self.take else None,
+                    "paired": self.owner is not None}
+        if cmd in ("stop", "restart"):
+            code = EXIT_SHUTDOWN if cmd == "stop" else EXIT_RESTART
+            threading.Thread(target=self.local_exit, args=(code,), daemon=True).start()
+            return {"ok": True}
+        return {"error": f"unknown command {cmd!r}"}
+
+    def local_exit(self, code: int) -> None:
+        """Stop or restart from the PC. The Telegram long poll can take 30 s to return, so if the
+        loop hasn't ended a few seconds later the process exits directly (state is already saved)."""
+        log.info("local %s requested", "stop" if code == EXIT_SHUTDOWN else "restart")
+        self.say("🔴 TharOS stopped from the PC." if code == EXIT_SHUTDOWN else "♻️ Restarting TharOS…", silent=True)
+        self.exit_code = code
+        if self.current:
+            self.current.kill()
+        self.stop_event.set()
+        time.sleep(4)
+        logging.shutdown()
+        os._exit(code)
+
     def cmd_shutdown(self, arg, mid, files):
         if arg.lower() != "confirm":
             return self.say("⚠️ This stops TharOS until the PC is restarted or you start it locally. "
@@ -1090,7 +1117,9 @@ def run_bot() -> int:
         return EXIT_SHUTDOWN
     cfg = load_config()
     log.info("TharOS v%s starting (claude=%s, owner=%s)", __version__, cfg.claude_bin, cfg.owner_id)
-    return TharOS(cfg).run()
+    app = TharOS(cfg)
+    control.serve(lock, app.control)
+    return app.run()
 
 
 def supervise() -> int:
@@ -1099,21 +1128,58 @@ def supervise() -> int:
     if lock is None:
         print("TharOS supervisor is already running.")
         return 0
+    stopping, wake = threading.Event(), threading.Event()
+    box: dict = {"child": None, "started": time.time()}
+
+    def wait_child(seconds: float) -> None:
+        child = box["child"]
+        if child is None:
+            return
+        try:
+            child.wait(seconds)
+        except subprocess.TimeoutExpired:
+            log.warning("bot didn't exit, killing pid=%s", child.pid)
+            child.kill()
+
+    def handle(cmd: str) -> dict:
+        child = box["child"]
+        alive = child is not None and child.poll() is None
+        if cmd == "status":
+            return {"role": "supervisor", "version": __version__, "pid": os.getpid(),
+                    "child": child.pid if alive else None, "uptime": round(time.time() - box["started"])}
+        if cmd == "stop":
+            stopping.set()
+            wake.set()
+            if alive and control.request(LOCK_PORT_BOT, "stop") is None:
+                child.kill()                   # the bot isn't answering
+            threading.Thread(target=wait_child, args=(10,), daemon=True).start()
+            return {"ok": True}
+        if cmd == "restart":
+            wake.set()                         # skip any crash backoff
+            if alive and control.request(LOCK_PORT_BOT, "restart") is None:
+                child.kill()
+            return {"ok": True}
+        return {"error": f"unknown command {cmd!r}"}
+
+    control.serve(lock, handle)
     backoff = 5
-    while True:
+    while not stopping.is_set():
         started = time.time()
+        wake.clear()
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--run"],
                                  cwd=str(ROOT), creationflags=CREATE_NO_WINDOW)
+        box["child"] = child
         log.info("bot started pid=%s", child.pid)
         code = child.wait()
         log.info("bot exited code=%s", code)
-        if code == EXIT_SHUTDOWN:
+        if code == EXIT_SHUTDOWN or stopping.is_set():
             return 0
-        if code == EXIT_RESTART:
+        if code == EXIT_RESTART or wake.is_set():
             backoff = 5
             continue
         backoff = 5 if time.time() - started > 300 else min(backoff * 2, 300)
-        time.sleep(backoff)
+        wake.wait(backoff)
+    return 0
 
 
 def main() -> int:

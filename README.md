@@ -20,23 +20,38 @@ Owner-locked: only the paired Telegram account is obeyed.
 | Talk instead of typing | Send a voice note. It's transcribed on the PC (offline Whisper), you get the text back as 🎤 …, and it's handled exactly like a typed message: TharOS job, or the session you control |
 | Control the job | `/stop`, `/queue`, `/mode`, `/model`, `/effort` |
 
-## Quick start (already done on this PC)
+## Install
 
-```powershell
-# 1. Put the bot token in .env (copy .env.example), then start:
-powershell -File scripts\start.ps1
-# 2. In Telegram, send /pair <code> to the bot (code is in state\pairing_code.txt / logs\tharos.log)
-# 3. Start automatically at Windows login:
-powershell -File scripts\install_autostart.ps1
-```
+Needs Windows 10/11, Python 3.10+ (python.org, with tkinter) and Claude Code.
 
-`scripts\status.ps1` shows if it's running · `scripts\stop.ps1` stops it · send `/restart` from Telegram after code changes.
+1. Double-click **`setup.cmd`** (no admin needed; run it again any time to repair or update). It adds
+   TharOS to the Start menu, to Settings > Apps (with Uninstall), to Windows sign-in, and registers the
+   Claude Code hooks. TharOS keeps running from this folder.
+2. The settings window opens: paste the bot token from @BotFather (**Check** tests it), **Save**, **Start**.
+3. In Telegram, send `/pair <code>` to the bot (the code is in `state\pairing_code.txt` / `logs\tharos.log`).
+4. Optional: give the bot its picture: @BotFather > `/setuserpic` > send `assets\botpic.png`.
+
+**The tray icon** sits under "Show hidden icons" on the taskbar (drag it out to keep it visible):
+amber = running, grey = stopped. Left-click opens the settings; right-click has Start / Stop / Restart,
+logs, received files, the TharOS folder, Start with Windows, and Quit. Opening **TharOS** from the
+Start menu while it runs shows the settings window.
+
+Light by design: the tray is about 13 MB of RAM (standard-library Win32 calls, no GUI toolkit), the
+settings window only runs while it's open, and the bot itself is two `pythonw.exe` processes (a
+supervisor that restarts it, and the bot).
+
+From a terminal: `scripts\status.ps1` · `scripts\stop.ps1` · `scripts\start.ps1` · send `/restart` from
+Telegram after code changes.
 
 ## Pieces
 
 | File | Role |
 |---|---|
 | `tharos_bot.py` | Daemon: supervisor + Telegram long-polling bot + Claude job runner |
+| `tharos_tray.pyw`, `tharos_settings.pyw`, `tharos/app.py` | Tray icon, settings window, and their start/stop/autostart/.env helpers |
+| `tharos/control.py` | Local control channel (status / stop / restart) on the bot's and supervisor's lock ports |
+| `setup.cmd`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/install_hooks.py` | Installer, uninstaller, Claude Code hook registration |
+| `assets/`, `scripts/make_icons.py` | Logo: app and tray icons, Telegram bot picture (regenerate with Pillow) |
 | `tharos_notify.py` | CLI any script/Claude session can use to message you or send files |
 | `tharos_live.py` | Connects a live interactive Claude session via a Monitor (register / watch / reply) |
 | `tharos/claude_sessions.py` | Finds running Claude sessions (hook registry + process scan), reads transcripts |
