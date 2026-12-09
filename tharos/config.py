@@ -1,0 +1,85 @@
+"""Configuration: loads .env (real environment variables win) and fixed paths."""
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = ROOT / ".env"
+STATE_DIR = ROOT / "state"
+LOG_DIR = ROOT / "logs"
+INBOX_DIR = ROOT / "inbox"          # files you send from Telegram land here
+LIVE_DIR = STATE_DIR / "live"       # relay for live (interactive) Claude sessions
+
+for _d in (STATE_DIR, LOG_DIR, INBOX_DIR, LIVE_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions", "manual", "dontAsk", "plan")
+
+
+def load_env(path: Path = ENV_PATH) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if path.exists():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            values[key.strip()] = val.strip().strip('"').strip("'")
+    for key in list(values):
+        if os.environ.get(key):
+            values[key] = os.environ[key]
+    return values
+
+
+def _find_claude(explicit: str) -> str:
+    if explicit:
+        return explicit
+    for cand in ("claude", "claude.exe", "claude.cmd"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return str(Path.home() / ".local" / "bin" / "claude.exe")
+
+
+@dataclass
+class Config:
+    token: str
+    owner_id: int | None
+    default_cwd: str
+    projects_root: str
+    permission_mode: str
+    model: str
+    effort: str
+    claude_bin: str
+    job_timeout_min: int
+    keep_awake: bool
+    stop_notify_min_seconds: int
+    show_cost: bool
+    host_label: str
+
+
+def load_config() -> Config:
+    env = load_env()
+    token = env.get("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        raise SystemExit("TELEGRAM_BOT_TOKEN is missing in .env")
+    owner = env.get("OWNER_CHAT_ID", "").strip()
+    return Config(
+        token=token,
+        owner_id=int(owner) if owner.lstrip("-").isdigit() else None,
+        default_cwd=env.get("DEFAULT_CWD", "D:/Projects"),
+        projects_root=env.get("PROJECTS_ROOT", "D:/Projects"),
+        permission_mode=env.get("PERMISSION_MODE", "auto"),
+        model=env.get("CLAUDE_MODEL", ""),
+        effort=env.get("CLAUDE_EFFORT", ""),
+        claude_bin=_find_claude(env.get("CLAUDE_BIN", "")),
+        job_timeout_min=int(env.get("JOB_TIMEOUT_MIN", "120")),
+        keep_awake=env.get("KEEP_AWAKE", "1") == "1",
+        stop_notify_min_seconds=int(env.get("STOP_NOTIFY_MIN_SECONDS", "60")),
+        show_cost=env.get("SHOW_COST", "0") == "1",
+        host_label=env.get("HOST_LABEL", socket.gethostname()),
+    )

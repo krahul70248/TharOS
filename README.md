@@ -1,0 +1,77 @@
+# TharOS Bot 🤖📱 → 🖥
+
+**Telegram ⇄ Claude Code bridge.** Control Claude Code on your home PC from your phone, get alerts when Claude finishes or needs you, and chat with live terminal sessions.
+
+Owner-locked: only the paired Telegram account is obeyed.
+
+## What it does
+
+| You want to… | How |
+|---|---|
+| Ask Claude to do anything on the PC | Just send a message. A headless Claude Code job runs in the current folder, streams progress, then replies. The conversation continues until `/new`. |
+| Work in a specific project | `/projects` → `/cd 3` (or `/cd D:/Projects/X`) |
+| Continue a session you started at the desk | `/recent` → `/resume 2` |
+| Control a Claude terminal that's open right now | `/live` → `/takeit 2`. Your messages are typed into it, replies come back. `/key esc`, `/key 1` for prompts, `/release` to hand back |
+| Get told when Claude finishes or needs you | Automatic via Claude Code hooks. `/notify on|off` |
+| Check the PC | `/status` (CPU/RAM/disk/GPU/battery/jobs), `/screenshot`, `/camera` (webcam photo; `/camera list`, `/camera <n>`) |
+| Run a command directly | `/sh Get-Process claude` (PowerShell) |
+| Move files | Send a file (caption = prompt) · `/get <path>` to download |
+| Control the job | `/stop`, `/queue`, `/mode`, `/model`, `/effort` |
+
+## Quick start (already done on this PC)
+
+```powershell
+# 1. Put the bot token in .env (copy .env.example), then start:
+powershell -File scripts\start.ps1
+# 2. In Telegram, send /pair <code> to the bot (code is in state\pairing_code.txt / logs\tharos.log)
+# 3. Start automatically at Windows login:
+powershell -File scripts\install_autostart.ps1
+```
+
+`scripts\status.ps1` shows if it's running · `scripts\stop.ps1` stops it · send `/restart` from Telegram after code changes.
+
+## Pieces
+
+| File | Role |
+|---|---|
+| `tharos_bot.py` | Daemon: supervisor + Telegram long-polling bot + Claude job runner |
+| `tharos_notify.py` | CLI any script/Claude session can use to message you or send files |
+| `tharos_live.py` | Connects a live interactive Claude session via a Monitor (register / watch / reply) |
+| `tharos/claude_sessions.py` | Finds running Claude sessions (hook registry + process scan), reads transcripts |
+| `tharos/takeover.py`, `tharos/console_input.py` | `/takeit`: types into a session's console, streams its transcript back |
+| `hooks/claude_hook.py` | Claude Code hook (SessionStart, UserPromptSubmit, Notification, Stop, SessionEnd) → session registry + Telegram alerts |
+| `tharos/` | Library: Telegram API, Claude runner, formatting, state, live relay, PC tools |
+| `scripts/` | start / stop / status / autostart (PowerShell) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Operations](docs/OPERATIONS.md) · [Changelog](docs/CHANGELOG.md) |
+
+## Sending updates from anywhere
+
+```bash
+python D:/Projects/TharOS_Bot/tharos_notify.py "Build passed ✅"
+python D:/Projects/TharOS_Bot/tharos_notify.py --file D:/out/report.pdf --caption "Final report"
+python D:/Projects/TharOS_Bot/tharos_notify.py --tag research "Synthesis done"
+```
+
+## Controlling a running Claude terminal (`/live`, `/takeit`)
+
+Nothing to set up per session. Open Claude Code in any terminal (VS Code, Windows Terminal…) and it shows up:
+
+1. `/live` lists every interactive Claude session running on the PC: folder, title, status (working / idle / needs you), host.
+2. `/takeit <n>` takes one over. Your messages are **typed into that terminal** (the desk view stays in sync), and TharOS follows its transcript: a progress message while it works, then the reply. Things typed at the desk are reported too.
+3. Permission prompts arrive as 🔔 alerts: answer with `/key 1` (yes), `/key 2` (yes, don't ask again) or `/key esc` (no). `/key esc` also interrupts Claude.
+4. Claude's own commands work while you control it: `/compact`, `/clear`, … Use `//model`, `//status` for names TharOS also has.
+5. `/release` hands it back (it keeps running). If the session is closed at the PC, TharOS switches back by itself.
+
+How it works: Claude Code hooks register each session (PID, folder, transcript); a process scan also finds sessions that were open before the hooks existed. Typing uses `AttachConsole` + `WriteConsoleInput` (`tharos/console_input.py`), so it needs a real terminal: the VS Code *chat panel* has no console and can't be taken over.
+
+## Connecting a live session with a Monitor (older method)
+
+Ask Claude in that terminal: *"connect this session to TharOS as `<name>`"*. It runs:
+
+1. `python tharos_live.py register <name> --desc "..."`
+2. Monitor tool: `python -u tharos_live.py watch <name>`. Each Telegram message becomes an event in the session. Re-arm it when the monitor expires (max 30 min); unread messages are kept.
+3. Replies: `python tharos_notify.py --tag <name> "..."`
+
+On your phone: `/live <name>` routes your messages to that session; `/live off` goes back to headless jobs.
+
+Requires Python 3.10+ (stdlib only; `psutil` optional for `/status`) and Claude Code CLI on PATH.

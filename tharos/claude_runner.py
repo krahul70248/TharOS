@@ -1,0 +1,146 @@
+"""Runs headless Claude Code (`claude -p`) and parses its stream-json events."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+from .config import ROOT
+
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+BRIDGE_PROMPT = f"""You are being driven remotely through TharOS, a Telegram bridge. The user is on their phone, away from this PC.
+- Reply in a mobile-friendly way: short paragraphs, bullet points, no wide tables, and the key outcome first.
+- You cannot ask interactive questions mid-task. If you are blocked, explain what you need in your final message.
+- To send the user a file, image or screenshot, run: python "{ROOT.as_posix()}/tharos_notify.py" --file "<absolute path>" [--caption "..."]
+- To push a progress update during a long task, run: python "{ROOT.as_posix()}/tharos_notify.py" "<short markdown message>"
+- Files the user sends from Telegram are saved under {ROOT.as_posix()}/inbox/ and their paths appear in the prompt."""
+
+
+def _short(text, n=90) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def summarize_tool(name: str, inp: dict | None) -> str:
+    inp = inp or {}
+    if name in ("Bash", "PowerShell"):
+        return f"{name}: {_short(inp.get('command', ''))}"
+    if name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        p = inp.get("file_path") or inp.get("notebook_path") or ""
+        return f"{name}: {os.path.basename(p) or p}"
+    if name in ("Grep", "Glob"):
+        return f"{name}: {_short(inp.get('pattern', ''), 60)}"
+    if name == "WebSearch":
+        return f"WebSearch: {_short(inp.get('query', ''), 70)}"
+    if name == "WebFetch":
+        return f"WebFetch: {_short(inp.get('url', ''), 70)}"
+    if name in ("Agent", "Task"):
+        return f"Agent: {_short(inp.get('description', ''), 70)}"
+    if name.startswith("mcp__"):
+        return "MCP: " + name.split("__", 2)[-1]
+    return name
+
+
+@dataclass
+class Progress:
+    started: float = field(default_factory=time.time)
+    steps: int = 0
+    last_tool: str = ""
+    last_text: str = ""
+    session_id: str | None = None
+    model: str | None = None
+    result: dict | None = None
+    error: str | None = None
+    tools: list = field(default_factory=list)
+
+
+class ClaudeJob:
+    def __init__(self, claude_bin: str, prompt: str, cwd: str, session_id: str, resume: bool,
+                 name: str, mode: str, model: str = "", effort: str = ""):
+        self.claude_bin, self.prompt, self.cwd = claude_bin, prompt, cwd
+        self.session_id, self.resume, self.name = session_id, resume, name
+        self.mode, self.model, self.effort = mode, model, effort
+        self.progress = Progress(session_id=session_id)
+        self.proc: subprocess.Popen | None = None
+        self.killed = False
+        self.timed_out = False
+        self.stderr_lines: list[str] = []
+
+    def command(self) -> list[str]:
+        cmd = [self.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
+               "--permission-mode", self.mode, "--append-system-prompt", BRIDGE_PROMPT]
+        if self.resume:
+            cmd += ["--resume", self.session_id]
+        else:
+            cmd += ["--session-id", self.session_id, "--name", self.name]
+        if self.model:
+            cmd += ["--model", self.model]
+        if self.effort:
+            cmd += ["--effort", self.effort]
+        return cmd
+
+    def _read_stderr(self):
+        assert self.proc and self.proc.stderr
+        for raw in self.proc.stderr:
+            self.stderr_lines.append(raw.decode("utf-8", "replace").rstrip())
+            del self.stderr_lines[:-60]
+
+    def run(self) -> Progress:
+        env = dict(os.environ, THAROS_JOB="1")
+        self.proc = subprocess.Popen(
+            self.command(), cwd=self.cwd, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+        )
+        err_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        err_thread.start()
+        try:
+            self.proc.stdin.write(self.prompt.encode("utf-8"))
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        for raw in self.proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                self._handle(json.loads(line))
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                continue
+        self.proc.wait()
+        err_thread.join(timeout=2)
+        if self.progress.result is None and not self.killed:
+            tail = "\n".join(self.stderr_lines[-15:])
+            self.progress.error = f"claude exited with code {self.proc.returncode}\n{tail}".strip()
+        return self.progress
+
+    def _handle(self, ev: dict) -> None:
+        kind = ev.get("type")
+        if kind == "system" and ev.get("subtype") == "init":
+            self.progress.session_id = ev.get("session_id") or self.progress.session_id
+            self.progress.model = ev.get("model")
+        elif kind == "assistant":
+            if ev.get("parent_tool_use_id"):
+                return
+            for block in (ev.get("message") or {}).get("content") or []:
+                if block.get("type") == "tool_use":
+                    self.progress.steps += 1
+                    s = summarize_tool(block.get("name", ""), block.get("input"))
+                    self.progress.last_tool = s
+                    self.progress.tools.append(s)
+                elif block.get("type") == "text" and (block.get("text") or "").strip():
+                    self.progress.last_text = block["text"].strip()
+        elif kind == "result":
+            self.progress.result = ev
+            self.progress.session_id = ev.get("session_id") or self.progress.session_id
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.proc and self.proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                           capture_output=True, creationflags=CREATE_NO_WINDOW)

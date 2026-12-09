@@ -1,0 +1,969 @@
+#!/usr/bin/env python
+"""TharOS Bot: Telegram <-> Claude Code bridge daemon.
+
+Run modes:
+  python tharos_bot.py            # supervisor (default): runs the bot and restarts it if it crashes
+  python tharos_bot.py --run      # the bot itself (single instance)
+  pythonw tharos_bot.py           # same as default, no console window (used by autostart)
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import queue
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from tharos import __version__  # noqa: E402
+from tharos import claude_sessions as cs  # noqa: E402
+from tharos import live  # noqa: E402
+from tharos import system_tools as st  # noqa: E402
+from tharos.claude_runner import ClaudeJob  # noqa: E402
+from tharos.takeover import TakeOver, valid_keys  # noqa: E402
+from tharos.config import (ENV_PATH, INBOX_DIR, LOG_DIR, PERMISSION_MODES, STATE_DIR,  # noqa: E402
+                           Config, load_config)
+from tharos.formatting import esc, fmt_duration  # noqa: E402
+from tharos.messaging import edit_html, send_file, send_html, send_markdown  # noqa: E402
+from tharos.state import State  # noqa: E402
+from tharos.telegram_api import Bot, TelegramError  # noqa: E402
+
+EXIT_RESTART, EXIT_SHUTDOWN = 3, 10
+LOCK_PORT_SUPERVISOR, LOCK_PORT_BOT = 47630, 47631
+CREATE_NO_WINDOW = 0x08000000
+log = logging.getLogger("tharos")
+
+HELP = """<b>🤖 TharOS: Claude Code remote</b>
+Just type a message and Claude Code works on it on your PC. The conversation continues until you send /new.
+
+<b>Claude</b>
+/new [name]: start a fresh Claude session
+/sessions: sessions started from Telegram
+/recent: latest Claude sessions on the PC (terminal too)
+/resume &lt;n|id&gt;: continue a session from the last list
+/stop: kill the running job · /queue: show queued prompts
+/mode [auto|acceptEdits|bypassPermissions|plan]: permission mode
+/model [opus|sonnet|haiku|default] · /effort [low…max|default]
+
+<b>Files &amp; folders</b>
+/projects: list projects, then /cd &lt;n&gt;
+/cd &lt;path&gt; · /pwd · /ls [path]
+/get &lt;path&gt;: download a file from the PC
+Send a file or photo to upload it (the caption becomes the prompt)
+
+<b>PC</b>
+/status: CPU, RAM, disk, GPU, battery, jobs
+/sh &lt;command&gt;: run PowerShell directly
+/screenshot: capture the screen
+/camera: webcam photo · /camera list · /camera &lt;n&gt;
+
+<b>Claude terminals on the PC</b>
+/live: Claude sessions running on the PC right now
+/takeit &lt;n&gt;: control one from here (your messages are typed into it)
+/key esc|1|2|enter|up|down|shift+tab: press keys in it
+/release: hand it back to the PC
+While controlling: other /commands go to the session (//model for clashes)
+/notify on|off: Claude Code finish/attention alerts
+/live &lt;name&gt; · /to &lt;name&gt; &lt;msg&gt;: Monitor-connected sessions
+
+/ping · /restart · /shutdown confirm"""
+
+BOT_COMMANDS = [
+    ("help", "Show commands"), ("status", "PC + Claude status"), ("new", "Start a fresh Claude session"),
+    ("sessions", "Telegram-started sessions"), ("recent", "Recent Claude sessions on the PC"),
+    ("resume", "Resume a session: /resume <n|id>"), ("stop", "Stop the running job"),
+    ("queue", "Show queued prompts"), ("projects", "List projects"), ("cd", "Change folder"),
+    ("pwd", "Current folder"), ("ls", "List files"), ("get", "Download a file"),
+    ("sh", "Run a PowerShell command"), ("screenshot", "Screenshot of the PC"),
+    ("camera", "Webcam photo: /camera [list|n]"),
+    ("mode", "Permission mode"), ("model", "Claude model"), ("effort", "Effort level"),
+    ("live", "Claude sessions running on the PC"), ("takeit", "Control a running Claude session"),
+    ("key", "Press keys in it: esc, 1, 2…"), ("release", "Hand the session back"),
+    ("to", "Message a Monitor-connected session"),
+    ("notify", "Claude Code alerts on/off"), ("ping", "Is TharOS alive?"), ("restart", "Restart TharOS"),
+]
+
+
+# --------------------------------------------------------------------------- utilities
+
+def setup_logging(name: str) -> None:
+    handler = RotatingFileHandler(LOG_DIR / f"{name}.log", maxBytes=1_000_000, backupCount=5, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    if sys.stdout is not None and hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+        root.addHandler(logging.StreamHandler(sys.stdout))
+
+
+def single_instance(port: int) -> socket.socket | None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return sock
+    except OSError:
+        sock.close()
+        return None
+
+
+def set_env_value(key: str, value: str) -> None:
+    text = ENV_PATH.read_text(encoding="utf-8") if ENV_PATH.exists() else ""
+    if re.search(rf"^{key}=.*$", text, flags=re.M):
+        text = re.sub(rf"^{key}=.*$", f"{key}={value}", text, flags=re.M)
+    else:
+        text = text.rstrip("\n") + f"\n{key}={value}\n"
+    ENV_PATH.write_text(text, encoding="utf-8")
+
+
+def safe_filename(name: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip() or "file"
+    return name[:120]
+
+
+# --------------------------------------------------------------------------- the bot
+
+class TharOS:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.bot = Bot(cfg.token)
+        self.state = State()
+        self.owner = cfg.owner_id
+        self.jobs: queue.Queue = queue.Queue()
+        self.pending: list[dict] = []
+        self.current: ClaudeJob | None = None
+        self.current_item: dict | None = None
+        self.take: TakeOver | None = None      # live terminal session driven via /takeit
+        self.stop_event = threading.Event()
+        self.exit_code = 0
+        self.started = time.time()
+        self.pair_code = None
+        if self.owner is None:
+            code_file = STATE_DIR / "pairing_code.txt"
+            if not code_file.exists():
+                code_file.write_text(secrets.token_hex(3).upper(), encoding="utf-8")
+            self.pair_code = code_file.read_text(encoding="utf-8").strip()
+            log.warning("Not paired. Send '/pair %s' to the bot from your Telegram account.", self.pair_code)
+
+    # ---- settings accessors
+    def cwd(self) -> str:
+        return self.state.get("cwd") or self.cfg.default_cwd
+
+    def mode(self) -> str:
+        return self.state.get("mode") or self.cfg.permission_mode
+
+    def model(self) -> str:
+        return self.state.get("model") or self.cfg.model
+
+    def effort(self) -> str:
+        return self.state.get("effort") or self.cfg.effort
+
+    # ---- sending
+    def say(self, html_text: str, reply_to: int | None = None, silent: bool = False) -> int | None:
+        if self.owner is None:
+            return None
+        try:
+            return send_html(self.bot, self.owner, html_text, reply_to, silent)
+        except TelegramError as e:
+            log.error("send failed: %s", e)
+            return None
+
+    def say_md(self, md: str, reply_to: int | None = None) -> None:
+        try:
+            send_markdown(self.bot, self.owner, md, reply_to)
+        except TelegramError as e:
+            log.error("send_markdown failed: %s", e)
+
+    def edit(self, message_id: int | None, html_text: str) -> None:
+        if not message_id:
+            return
+        try:
+            edit_html(self.bot, self.owner, message_id, html_text)
+        except TelegramError as e:
+            log.debug("edit failed: %s", e)
+
+    def react(self, message_id: int, emoji: str = "👀") -> None:
+        try:
+            self.bot.call("setMessageReaction", {"chat_id": self.owner, "message_id": message_id,
+                                                 "reaction": [{"type": "emoji", "emoji": emoji}]}, retries=1)
+        except TelegramError:
+            pass
+
+    def typing(self) -> None:
+        try:
+            self.bot.call("sendChatAction", {"chat_id": self.owner, "action": "typing"}, retries=0, timeout=10)
+        except TelegramError:
+            pass
+
+    # ---- main loop
+    def run(self) -> int:
+        if self.cfg.keep_awake:
+            st.keep_awake(True)
+        try:
+            self.bot.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in BOT_COMMANDS]})
+        except TelegramError as e:
+            log.warning("setMyCommands failed: %s", e)
+        threading.Thread(target=self.worker, name="claude-worker", daemon=True).start()
+        if self.owner:
+            self.say(f"🟢 <b>TharOS online</b> · {esc(self.cfg.host_label)} · v{__version__}\n"
+                     f"📂 {esc(self.cwd())} · 🔐 {esc(self.mode())}", silent=True)
+            self.restore_take()
+        try:
+            cs.prune_registry()
+        except Exception:
+            log.exception("prune_registry failed")
+        offset = self.state.get("offset", 0)
+        conflict_warned = False
+        while not self.stop_event.is_set():
+            try:
+                updates = self.bot.call("getUpdates", {"offset": offset, "timeout": 30,
+                                                       "allowed_updates": ["message", "edited_message"]},
+                                        timeout=45, retries=0)
+                conflict_warned = False
+            except TelegramError as e:
+                if e.code == 409:
+                    if not conflict_warned:
+                        log.error("409 Conflict: another program is polling this bot token "
+                                  "(official Telegram plugin or a second TharOS?). Retrying.")
+                        conflict_warned = True
+                    time.sleep(10)
+                else:
+                    log.warning("getUpdates failed: %s", e)
+                    time.sleep(3)
+                continue
+            for upd in updates:
+                offset = upd["update_id"] + 1
+                self.state.set(offset=offset)
+                try:
+                    self.handle_update(upd)
+                except Exception as e:  # never let one bad update kill the bot
+                    log.exception("update handling failed")
+                    self.say(f"💥 Internal error: <code>{esc(e)}</code>")
+        try:
+            self.bot.call("getUpdates", {"offset": offset, "timeout": 0}, retries=1)  # confirm last update
+        except TelegramError:
+            pass
+        return self.exit_code
+
+    def handle_update(self, upd: dict) -> None:
+        msg = upd.get("message") or upd.get("edited_message")
+        if not msg:
+            return
+        user = msg.get("from") or {}
+        chat = msg.get("chat") or {}
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        if self.owner is None:
+            self.try_pair(user, chat, text)
+            return
+        if user.get("id") != self.owner or chat.get("type") != "private":
+            log.warning("Ignored message from unauthorized user id=%s username=%s",
+                        user.get("id"), user.get("username"))
+            return
+        mid = msg["message_id"]
+        files = self.collect_files(msg, mid)
+        if text.startswith("/"):
+            taking = self.state.get("route") == "take"
+            if text.startswith("//") and taking:   # "//model sonnet" -> "/model sonnet" typed into the session
+                return self.take_message(text[1:], files, mid)
+            head, _, arg = text.partition(" ")
+            cmd = head[1:].split("@")[0].lower()
+            handler = getattr(self, f"cmd_{cmd}", None)
+            if handler:
+                log.info("command /%s %s", cmd, arg[:80])
+                handler(arg.strip(), mid, files)
+            elif taking:                           # not a TharOS command: a Claude Code slash command for the session
+                self.take_message(text, files, mid)
+            else:
+                self.say(f"Unknown command <code>/{esc(cmd)}</code>. Send /help", mid)
+            return
+        if files and not text:
+            pend = self.state.get("pending_files", []) + files
+            self.state.set(pending_files=pend)
+            self.say("📎 Saved on PC:\n" + "\n".join(f"<code>{esc(f)}</code>" for f in files)
+                     + "\nThey'll be attached to your next message.", mid)
+            return
+        if not text:
+            return
+        route = self.state.get("route", "claude")
+        if route == "take":
+            self.take_message(text, files, mid)
+        elif route.startswith("live:"):
+            self.deliver_live(route[5:], text, files, mid)
+        else:
+            self.enqueue(text, mid, files)
+
+    def try_pair(self, user: dict, chat: dict, text: str) -> None:
+        if chat.get("type") != "private" or not self.pair_code:
+            return
+        if text.upper().replace("/PAIR", "").strip() == self.pair_code:
+            self.owner = int(user["id"])
+            set_env_value("OWNER_CHAT_ID", str(self.owner))
+            (STATE_DIR / "pairing_code.txt").unlink(missing_ok=True)
+            log.info("Paired with user %s (%s)", self.owner, user.get("username"))
+            self.say("✅ <b>Paired.</b> This Telegram account is now the only one that can control TharOS.\n\n" + HELP)
+        else:
+            log.warning("Unpaired message from id=%s ignored", user.get("id"))
+
+    # ---- attachments
+    def collect_files(self, msg: dict, mid: int) -> list[str]:
+        items = []
+        if msg.get("document"):
+            d = msg["document"]
+            items.append((d["file_id"], d.get("file_name") or f"document_{mid}"))
+        if msg.get("photo"):
+            items.append((msg["photo"][-1]["file_id"], f"photo_{mid}.jpg"))
+        for kind, ext in (("voice", "ogg"), ("audio", "mp3"), ("video", "mp4"), ("video_note", "mp4")):
+            if msg.get(kind):
+                items.append((msg[kind]["file_id"], msg[kind].get("file_name") or f"{kind}_{mid}.{ext}"))
+        saved = []
+        for file_id, name in items:
+            try:
+                info = self.bot.call("getFile", {"file_id": file_id})
+                data = self.bot.download(info["file_path"])
+                folder = INBOX_DIR / time.strftime("%Y-%m-%d")
+                folder.mkdir(parents=True, exist_ok=True)
+                dest = folder / safe_filename(name)
+                if dest.exists():
+                    dest = folder / f"{dest.stem}_{int(time.time())}{dest.suffix}"
+                dest.write_bytes(data)
+                saved.append(str(dest))
+            except (TelegramError, OSError) as e:
+                self.say(f"⚠️ Couldn't download <code>{esc(name)}</code>: {esc(e)} (bots can fetch files up to 20 MB)", mid)
+        return saved
+
+    # ---- live sessions
+    def deliver_live(self, name: str, text: str, files: list[str], mid: int) -> None:
+        live.deliver(name, text, files, mid)
+        meta = live.get(name)
+        if live.is_online(meta):
+            self.react(mid, "👀")
+        else:
+            seen = fmt_duration(time.time() - meta["last_seen"]) + " ago" if meta else "never"
+            self.say(f"📥 Queued for live session <b>{esc(name)}</b>. It looks offline (last seen {seen}), "
+                     f"so it'll read this when it reconnects. Send /live off to talk to headless Claude instead.", mid)
+
+    # ---- /takeit: drive a running Claude terminal
+    STATUS_LABEL = {"working": "⏳ working", "idle": "💤 idle", "waiting": "🔔 needs you", "new": "🆕 no messages yet"}
+
+    def show_live(self, mid: int | None) -> None:
+        sessions = cs.list_live_sessions()
+        self.state.set(last_live=[{"pid": s.pid, "sid": s.sid} for s in sessions])
+        taken = self.take.s.pid if self.take else None
+        rows = []
+        for i, s in enumerate(sessions, 1):
+            mark = " ◀️ <b>controlling</b>" if s.pid == taken else ""
+            title = f"\n    <i>{esc(s.title[:70])}</i>" if s.title else ""
+            rows.append(f"{i}. <b>{esc(s.project)}</b>{mark}{title}\n    {self.STATUS_LABEL.get(s.status, s.status)} · "
+                        f"{esc(s.host)} · {fmt_duration(time.time() - s.last_activity)} ago"
+                        + (f" · <code>{s.sid[:8]}</code>" if s.sid else ""))
+        legacy = [m for m in live.list_sessions() if live.is_online(m)]
+        if not rows and not legacy:
+            return self.say("No Claude Code sessions are running on the PC. Open Claude Code in a terminal "
+                            "(VS Code, Windows Terminal…), then send /live again.", mid)
+        parts = []
+        if rows:
+            parts.append("<b>🖥 Claude sessions running on the PC</b>\n" + "\n".join(rows)
+                         + "\n\n/takeit &lt;n&gt; to control one from here")
+        if legacy:
+            parts.append("<b>Monitor-connected</b>: " + ", ".join(esc(m["name"]) for m in legacy)
+                         + " (/live &lt;name&gt;)")
+        self.say("\n\n".join(parts), mid)
+
+    def start_take(self, s: cs.LiveSession, mid: int | None) -> None:
+        if self.take and self.take.s.pid == s.pid:
+            return self.say(f"🎮 Already controlling <b>{esc(s.project)}</b>. /release to hand it back.", mid)
+        t = TakeOver(self, s)
+        ok, err = t.probe()
+        if not ok:
+            return self.say(f"⚠️ Can't type into <b>{esc(s.project)}</b>: {esc(err)}.", mid)
+        if self.take:
+            self.take.stop()
+        self.take = t
+        self.state.set(route="take", take={"pid": s.pid, "sid": s.sid, "cwd": s.cwd, "project": s.project})
+        t.start()
+        last = " ".join((s.last_text or "").split())
+        last_html = (f"\n\n<b>Last reply</b>: <i>{esc(last[:400] + ('…' if len(last) > 400 else ''))}</i>"
+                     if last else "")
+        self.say(f"🎮 <b>Took over {esc(s.project)}</b> ({esc(s.host)})"
+                 + (f"\n<i>{esc(s.title)}</i>" if s.title else "")
+                 + f"\n{self.STATUS_LABEL.get(s.status, s.status)} · last activity "
+                   f"{fmt_duration(time.time() - s.last_activity)} ago{last_html}\n\n"
+                   "Your messages are now typed into that terminal, and its replies come back here.\n"
+                   "/key esc interrupts · /key 1 or /key 2 answers a permission prompt · /release hands it back\n"
+                   "Claude commands work too: /compact, /clear… (use //model, //status for names TharOS also has)", mid)
+        if s.status == "waiting" and s.notify:
+            t.pending_prompt = s.notify
+            self.say(f"🔔 It's waiting on: {esc(s.notify.get('message', ''))}\n"
+                     "Answer with /key 1 (yes) · /key 2 (yes, don't ask again) · /key esc (no)")
+
+    def restore_take(self) -> None:
+        tk = self.state.get("take")
+        if self.state.get("route") != "take" or not tk:
+            return
+        s = next((x for x in cs.list_live_sessions() if x.pid == tk.get("pid")), None)
+        if s is None:
+            self.state.set(route="claude", take=None)
+            self.say(f"⚪ The session you were controlling ({esc(tk.get('project', '?'))}) has closed. "
+                     "Messages go to headless Claude again.", silent=True)
+            return
+        self.take = TakeOver(self, s)
+        self.take.start()
+        self.say(f"🎮 Still controlling <b>{esc(s.project)}</b>. /release to hand it back.", silent=True)
+
+    def on_take_ended(self, take: TakeOver, why: str) -> None:
+        if self.take is take:
+            self.take = None
+            self.state.set(route="claude", take=None)
+            self.say(f"⚪ <b>{esc(take.s.project)}</b> closed on the PC. Messages go to headless Claude again.")
+
+    def take_message(self, text: str, files: list[str], mid: int) -> None:
+        t = self.take
+        if t is None or not t.alive():
+            if t:
+                t.stop()
+            self.take = None
+            self.state.set(route="claude", take=None)
+            return self.say("⚪ The session you were controlling is gone, so this message wasn't sent. "
+                            "Messages go to headless Claude again: resend it, or /live.", mid)
+        if t.pending_prompt:
+            return self.say("🔔 Claude is waiting on a permission prompt, and typing now would press its keys. "
+                            "Answer it first: /key 1 (yes) · /key 2 (yes, don't ask again) · /key esc (no).", mid)
+        attach = self.state.get("pending_files", []) + files
+        if attach:
+            text += "\n\n[Files sent from Telegram, saved on this PC:]\n" + "\n".join(f"- {p}" for p in attach)
+            self.state.set(pending_files=[])
+        ok, err = t.type_text(text)
+        if ok:
+            self.react(mid, "👀")
+        else:
+            self.say(f"⚠️ Couldn't type into <b>{esc(t.s.project)}</b>: {esc(err)}", mid)
+
+    # ---- Claude jobs
+    def enqueue(self, prompt: str, mid: int, files: list[str]) -> None:
+        attach = self.state.get("pending_files", []) + files
+        if attach:
+            prompt += "\n\n[Files sent from Telegram, saved on this PC:]\n" + "\n".join(f"- {p}" for p in attach)
+            self.state.set(pending_files=[])
+        item = {"prompt": prompt, "mid": mid, "queued": time.time()}
+        busy = self.current is not None or self.pending
+        self.pending.append(item)
+        self.jobs.put(item)
+        if busy:
+            self.say(f"🕒 Queued (position {len(self.pending)}). Claude is still busy; /stop cancels the current job.", mid)
+
+    def worker(self) -> None:
+        while True:
+            item = self.jobs.get()
+            if item not in self.pending:      # removed via /queue clear
+                continue
+            try:
+                self.run_job(item)
+            except Exception as e:
+                log.exception("job crashed")
+                self.say(f"💥 Job crashed: <code>{esc(e)}</code>", item["mid"])
+            finally:
+                if item in self.pending:
+                    self.pending.remove(item)
+                self.current = None
+                self.current_item = None
+
+    def render_progress(self, job: ClaudeJob, headline: str = "⏳ Working") -> str:
+        p = job.progress
+        lines = [f"{headline} · {fmt_duration(time.time() - p.started)} · {p.steps} steps"]
+        if p.last_tool:
+            lines.append(f"🔧 {esc(p.last_tool)}")
+        if p.last_text:
+            snippet = " ".join(p.last_text.split())
+            lines.append(f"💬 <i>{esc(snippet[:220] + ('…' if len(snippet) > 220 else ''))}</i>")
+        lines.append(f"📂 {esc(Path(job.cwd).name or job.cwd)} · 🔐 {esc(job.mode)}")
+        return "\n".join(lines)
+
+    def run_job(self, item: dict, retry: bool = False) -> None:
+        cwd = self.cwd()
+        if not os.path.isdir(cwd):
+            self.say(f"⚠️ Folder not found: <code>{esc(cwd)}</code>. Use /cd.", item["mid"])
+            return
+        sid = self.state.get("session_id")
+        resume = bool(sid)
+        name = self.state.get("session_name") or ("TharOS · " + " ".join(item["prompt"].split())[:40])
+        if not sid:
+            sid = str(uuid.uuid4())
+        job = ClaudeJob(self.cfg.claude_bin, item["prompt"], cwd, sid, resume, name,
+                        self.mode(), self.model(), self.effort())
+        self.current, self.current_item = job, item
+        status_id = self.say(self.render_progress(job, "⏳ Starting"), item["mid"], silent=True)
+        runner = threading.Thread(target=job.run, name="claude-job", daemon=True)
+        runner.start()
+
+        def on_timeout():
+            job.timed_out = True
+            job.kill()
+        timer = threading.Timer(self.cfg.job_timeout_min * 60, on_timeout)
+        timer.start()
+        last_html, last_edit, last_typing = "", 0.0, 0.0
+        while runner.is_alive():
+            runner.join(timeout=1.0)
+            now = time.time()
+            if now - last_typing >= 5:
+                self.typing()
+                last_typing = now
+            if now - last_edit >= 4:
+                html_now = self.render_progress(job)
+                if html_now != last_html:
+                    self.edit(status_id, html_now)
+                    last_html = html_now
+                last_edit = now
+        timer.cancel()
+        p = job.progress
+        took = fmt_duration(time.time() - p.started)
+
+        if job.killed:
+            why = "⏱ Timed out" if job.timed_out else "🛑 Stopped"
+            self.edit(status_id, f"{why} after {took} · {p.steps} steps")
+            if p.session_id:
+                self._remember(p.session_id, name, cwd)
+            return
+        if p.result is None:
+            err = p.error or "unknown error"
+            if resume and not retry and "No conversation found" in err:
+                self.state.set(session_id=None, session_name=None)
+                self.edit(status_id, "♻️ Previous session not found here. Starting a new one…")
+                return self.run_job(item, retry=True)
+            self.edit(status_id, f"❌ Failed after {took}")
+            self.say(f"<b>Claude error</b>\n<pre>{esc(err[-3000:])}</pre>", item["mid"])
+            return
+
+        self._remember(p.session_id or sid, name, cwd)
+        res = p.result
+        ok = not res.get("is_error") and res.get("subtype") == "success"
+        meta = f" · {res.get('num_turns', '?')} turns"
+        if self.cfg.show_cost and res.get("total_cost_usd") is not None:
+            meta += f" · ${res['total_cost_usd']:.2f}"
+        self.edit(status_id, f"{'✅ Done' if ok else '⚠️ Ended: ' + esc(res.get('subtype', 'error'))} · {took} · "
+                             f"{p.steps} steps{meta}")
+        text = (res.get("result") or "").strip() or "(Claude finished without a text reply)"
+        self.say_md(text, item["mid"])
+        if len(text) > 12000:
+            out = STATE_DIR / "last_result.md"
+            out.write_text(text, encoding="utf-8")
+            try:
+                send_file(self.bot, self.owner, out, caption="Full reply as a file")
+            except TelegramError:
+                pass
+        denials = res.get("permission_denials") or []
+        if denials:
+            names = sorted({d.get("tool_name", "?") for d in denials})
+            self.say("🚫 Some actions were blocked by permission mode <b>" + esc(job.mode) + "</b>: "
+                     + esc(", ".join(names)) + "\nIf you trust the task: /mode bypassPermissions, then ask again.")
+
+    def _remember(self, sid: str, name: str, cwd: str) -> None:
+        self.state.set(session_id=sid, session_name=name)
+        self.state.remember_session(sid, name, cwd)
+
+    # =================================================================== commands
+    def cmd_start(self, arg, mid, files):
+        self.say(HELP, mid)
+
+    cmd_help = cmd_start
+
+    def cmd_pair(self, arg, mid, files):
+        self.say("✅ Already paired with this account.", mid)
+
+    def cmd_ping(self, arg, mid, files):
+        self.say(f"🏓 pong · TharOS v{__version__} · up {fmt_duration(time.time() - self.started)}", mid)
+
+    def cmd_status(self, arg, mid, files):
+        lines = [st.system_status(self.cfg.host_label), ""]
+        if self.current:
+            lines.append(self.render_progress(self.current, "🤖 Job running"))
+        else:
+            lines.append("🤖 Claude: idle")
+        if len(self.pending) > (1 if self.current else 0):
+            lines.append(f"🕒 Queue: {len(self.pending) - (1 if self.current else 0)}")
+        sid = self.state.get("session_id")
+        lines.append(f"🧵 Session: {esc(self.state.get('session_name') or 'new on next message')}"
+                     + (f" <code>{sid[:8]}</code>" if sid else ""))
+        lines.append(f"📂 {esc(self.cwd())}")
+        lines.append(f"🔐 {esc(self.mode())} · 🧠 {esc(self.model() or 'default')} · effort {esc(self.effort() or 'default')}")
+        lines.append(f"🔔 notify {'on' if self.state.get('notify', True) else 'off'} · route {esc(self.state.get('route', 'claude'))}")
+        if self.take:
+            lines.append(f"🎮 Controlling: <b>{esc(self.take.s.project)}</b> ({esc(self.take.s.host)}) · /release")
+        lives = [m for m in live.list_sessions() if live.is_online(m)]
+        if lives:
+            lines.append("🔗 Live: " + ", ".join(esc(m["name"]) for m in lives))
+        self.say("\n".join(lines), mid)
+
+    def cmd_new(self, arg, mid, files):
+        self.state.set(session_id=None, session_name=("TharOS · " + arg) if arg else None)
+        self.say(f"🆕 Your next message starts a fresh Claude session in <code>{esc(self.cwd())}</code>.", mid)
+
+    def cmd_sessions(self, arg, mid, files):
+        items = self.state.get("sessions", [])[:10]
+        if not items:
+            return self.say("No Telegram sessions yet. Just send a message.", mid)
+        cur = self.state.get("session_id")
+        self.state.set(last_list=[{"id": s["id"], "cwd": s["cwd"], "name": s["name"]} for s in items])
+        rows = [f"{i}. {'▶️ ' if s['id'] == cur else ''}<b>{esc(s['name'])}</b>\n    📂 {esc(Path(s['cwd']).name)} · "
+                f"{fmt_duration(time.time() - s['last_used'])} ago" for i, s in enumerate(items, 1)]
+        self.say("<b>Telegram sessions</b>\n" + "\n".join(rows) + "\n\n/resume &lt;n&gt; to continue one", mid)
+
+    def cmd_recent(self, arg, mid, files):
+        items = st.recent_sessions(10)
+        if not items:
+            return self.say("No Claude sessions found.", mid)
+        self.state.set(last_list=[{"id": s["id"], "cwd": s["cwd"], "name": s["title"] or s["id"][:8]} for s in items])
+        rows = []
+        for i, s in enumerate(items, 1):
+            age = time.time() - s["mtime"]
+            dot = "🟢" if age < 120 else "⚪"
+            rows.append(f"{i}. {dot} <b>{esc((s['title'] or '(untitled)')[:60])}</b>\n    📂 "
+                        f"{esc(Path(s['cwd'] or '?').name)} · {fmt_duration(age)} ago · <code>{s['id'][:8]}</code>")
+        self.say("<b>Recent Claude sessions on this PC</b>\n" + "\n".join(rows)
+                 + "\n\n🟢 = active right now. Resuming an active terminal session from here can conflict; "
+                   "use /live for that.\n/resume &lt;n&gt; to continue one headlessly", mid)
+
+    def cmd_resume(self, arg, mid, files):
+        if not arg:
+            return self.say("Usage: /resume &lt;n&gt; (after /sessions or /recent) or /resume &lt;session-id&gt;", mid)
+        target = None
+        lst = self.state.get("last_list", [])
+        if arg.isdigit() and 1 <= int(arg) <= len(lst):
+            target = lst[int(arg) - 1]
+        else:
+            for s in lst + self.state.get("sessions", []):
+                if s["id"].startswith(arg):
+                    target = s
+                    break
+            if not target and len(arg) >= 32:
+                target = {"id": arg, "cwd": self.cwd(), "name": "resumed " + arg[:8]}
+        if not target:
+            return self.say("Couldn't find that session. Try /recent first.", mid)
+        upd = {"session_id": target["id"], "session_name": target.get("name") or target["id"][:8]}
+        if target.get("cwd") and os.path.isdir(target["cwd"]):
+            upd["cwd"] = target["cwd"]
+        self.state.set(**upd)
+        self.say(f"▶️ Resumed <b>{esc(upd['session_name'])}</b>\n📂 {esc(self.cwd())}\nYour next message continues it.", mid)
+
+    def cmd_stop(self, arg, mid, files):
+        if arg.lower() == "all":
+            self.pending = [p for p in self.pending if p is self.current_item]
+        if self.current:
+            self.current.kill()
+            self.say("🛑 Stopping the current job…", mid)
+        else:
+            self.say("Nothing is running.", mid)
+
+    def cmd_queue(self, arg, mid, files):
+        waiting = [p for p in self.pending if p is not self.current_item]
+        if arg.lower() == "clear":
+            self.pending = [p for p in self.pending if p is self.current_item]
+            return self.say(f"🧹 Cleared {len(waiting)} queued prompt(s).", mid)
+        if not waiting:
+            return self.say("Queue is empty." + (" One job is running." if self.current else ""), mid)
+        rows = [f"{i}. {esc(' '.join(p['prompt'].split())[:80])}" for i, p in enumerate(waiting, 1)]
+        self.say("<b>Queued</b>\n" + "\n".join(rows) + "\n\n/queue clear to drop them", mid)
+
+    def cmd_mode(self, arg, mid, files):
+        if not arg:
+            return self.say(f"🔐 Permission mode: <b>{esc(self.mode())}</b>\nOptions: {', '.join(PERMISSION_MODES)}\n"
+                            "• auto: Claude's safety classifier approves routine actions (recommended)\n"
+                            "• acceptEdits: file edits OK, risky commands blocked\n"
+                            "• bypassPermissions: everything allowed (full remote control)", mid)
+        match = next((m for m in PERMISSION_MODES if m.lower() == arg.lower()), None)
+        if not match:
+            return self.say(f"Unknown mode. Options: {', '.join(PERMISSION_MODES)}", mid)
+        self.state.set(mode=match)
+        self.say(f"🔐 Permission mode → <b>{match}</b>" + (" ⚠️ Claude can now do anything on the PC." if match == "bypassPermissions" else ""), mid)
+
+    def cmd_model(self, arg, mid, files):
+        if not arg:
+            return self.say(f"🧠 Model: <b>{esc(self.model() or 'default (your Claude Code setting)')}</b>\n/model opus|sonnet|haiku|fable|default", mid)
+        self.state.set(model=None if arg.lower() == "default" else arg)
+        self.say(f"🧠 Model → <b>{esc(self.model() or 'default')}</b>", mid)
+
+    def cmd_effort(self, arg, mid, files):
+        if not arg:
+            return self.say(f"Effort: <b>{esc(self.effort() or 'default')}</b>\n/effort low|medium|high|xhigh|max|default", mid)
+        if arg.lower() not in ("low", "medium", "high", "xhigh", "max", "default"):
+            return self.say("Options: low, medium, high, xhigh, max, default", mid)
+        self.state.set(effort=None if arg.lower() == "default" else arg.lower())
+        self.say(f"Effort → <b>{esc(self.effort() or 'default')}</b>", mid)
+
+    def cmd_projects(self, arg, mid, files):
+        root = Path(self.cfg.projects_root)
+        try:
+            dirs = sorted([d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")],
+                          key=lambda d: d.stat().st_mtime, reverse=True)[:30]
+        except OSError as e:
+            return self.say(f"Can't read {esc(root)}: {esc(e)}", mid)
+        self.state.set(last_projects=[str(d) for d in dirs])
+        rows = [f"{i}. {esc(d.name)}" for i, d in enumerate(dirs, 1)]
+        self.say(f"<b>Projects in {esc(root)}</b> (recent first)\n" + "\n".join(rows) + "\n\n/cd &lt;n&gt; to switch", mid)
+
+    def cmd_cd(self, arg, mid, files):
+        if not arg:
+            return self.say(f"📂 {esc(self.cwd())}", mid)
+        projects = self.state.get("last_projects", [])
+        if arg.isdigit() and 1 <= int(arg) <= len(projects):
+            target = Path(projects[int(arg) - 1])
+        else:
+            p = Path(os.path.expandvars(os.path.expanduser(arg.strip('"'))))
+            target = p if p.is_absolute() else Path(self.cwd()) / p
+        target = target.resolve()
+        if not target.is_dir():
+            return self.say(f"Not a folder: <code>{esc(target)}</code>", mid)
+        self.state.set(cwd=str(target), session_id=None, session_name=None)
+        self.say(f"📂 Now in <b>{esc(target)}</b>\n🆕 Next message starts a new Claude session here.", mid)
+
+    def cmd_pwd(self, arg, mid, files):
+        self.say(f"📂 <code>{esc(self.cwd())}</code>", mid)
+
+    def cmd_ls(self, arg, mid, files):
+        p = Path(arg.strip('"')) if arg else Path(self.cwd())
+        if not p.is_absolute():
+            p = Path(self.cwd()) / p
+        try:
+            entries = sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
+        except OSError as e:
+            return self.say(f"Can't list: {esc(e)}", mid)
+        rows = []
+        for e in entries[:80]:
+            try:
+                rows.append(f"📁 {e.name}/" if e.is_dir() else f"📄 {e.name}  ({e.stat().st_size / 1024:.0f} KB)")
+            except OSError:
+                continue
+        more = f"\n… and {len(entries) - 80} more" if len(entries) > 80 else ""
+        self.say(f"<b>{esc(p)}</b>\n<pre>{esc(chr(10).join(rows) or '(empty)')}</pre>{more}", mid)
+
+    def cmd_get(self, arg, mid, files):
+        if not arg:
+            return self.say("Usage: /get &lt;path&gt;", mid)
+        p = Path(arg.strip('"'))
+        if not p.is_absolute():
+            p = Path(self.cwd()) / p
+        if not p.is_file():
+            return self.say(f"File not found: <code>{esc(p)}</code>", mid)
+        try:
+            send_file(self.bot, self.owner, p, caption=str(p), reply_to=mid, as_photo=False)
+        except TelegramError as e:
+            self.say(f"⚠️ {esc(e)}", mid)
+
+    def cmd_sh(self, arg, mid, files):
+        if not arg:
+            return self.say("Usage: /sh &lt;PowerShell command&gt;  (runs in the current folder, 3 min timeout)", mid)
+        self.typing()
+        code, out = st.run_shell(arg, self.cwd())
+        out = out.strip() or "(no output)"
+        head = f"{'✅' if code == 0 else '⚠️ exit ' + str(code)} <code>{esc(arg[:200])}</code>"
+        if len(out) > 3500:
+            path = STATE_DIR / "last_shell_output.txt"
+            path.write_text(out, encoding="utf-8")
+            self.say(head + f"\n<pre>{esc(out[-3000:])}</pre>", mid)
+            try:
+                send_file(self.bot, self.owner, path, caption="Full output", as_photo=False)
+            except TelegramError:
+                pass
+        else:
+            self.say(head + f"\n<pre>{esc(out)}</pre>", mid)
+
+    def cmd_screenshot(self, arg, mid, files):
+        self.typing()
+        out = STATE_DIR / "screenshot.jpg"
+        out.unlink(missing_ok=True)
+        ok, log_out = st.screenshot(out)
+        if not ok:
+            return self.say(f"⚠️ Screenshot failed (is the PC locked?)\n<pre>{esc(log_out[-1500:])}</pre>", mid)
+        try:
+            send_file(self.bot, self.owner, out, caption="🖥 " + time.strftime("%Y-%m-%d %H:%M:%S"), reply_to=mid)
+        except TelegramError as e:
+            self.say(f"⚠️ {esc(e)}", mid)
+
+    def cmd_camera(self, arg, mid, files):
+        cams = st.list_cameras()
+        if not cams:
+            return self.say("⚠️ No camera found (or ffmpeg is not installed / not on PATH).", mid)
+        a = arg.strip()
+        if a.lower() == "list":
+            rows = "\n".join(f"{i}. {esc(name)}" for i, (name, _) in enumerate(cams, 1))
+            return self.say(f"<b>Cameras</b>\n{rows}\n\nUse <code>/camera &lt;n&gt;</code>", mid)
+        if not a:  # default: first real camera, not a virtual one (OBS, phone link, …)
+            cam = next((c for c in cams if "virtual" not in c[0].lower()), cams[0])
+        elif a.isdigit() and 1 <= int(a) <= len(cams):
+            cam = cams[int(a) - 1]
+        else:
+            cam = next((c for c in cams if a.lower() in c[0].lower()), None)
+            if cam is None:
+                return self.say(f"No camera matches <code>{esc(a)}</code>. Send /camera list", mid)
+        self.typing()
+        out = STATE_DIR / "camera.jpg"
+        ok, log_out, bright = st.camera_snapshot(out, cam[1])
+        if not ok:
+            return self.say(f"⚠️ Camera capture failed: {esc(cam[0])}. Is another app using it?\n"
+                            f"<pre>{esc(log_out[-1200:])}</pre>", mid)
+        caption = f"📷 {cam[0]} · " + time.strftime("%Y-%m-%d %H:%M:%S")
+        if bright is not None and bright < 12:
+            caption += "\nVery dark: lights off or camera covered?"
+        try:
+            send_file(self.bot, self.owner, out, caption=caption, reply_to=mid)
+        except TelegramError as e:
+            self.say(f"⚠️ {esc(e)}", mid)
+
+    cmd_cam = cmd_camera
+
+    def cmd_notify(self, arg, mid, files):
+        if arg.lower() in ("on", "off"):
+            self.state.set(notify=arg.lower() == "on")
+        on = self.state.get("notify", True)
+        self.say(f"🔔 Claude Code alerts are <b>{'ON' if on else 'OFF'}</b>.\n"
+                 f"You get: 🔔 when any Claude session needs you, ✅ when a task longer than "
+                 f"{self.cfg.stop_notify_min_seconds}s finishes.\n/notify {'off' if on else 'on'} to change.", mid)
+
+    def cmd_live(self, arg, mid, files):
+        if not arg or arg.lower() in ("sessions", "list", "ls", "all"):
+            return self.show_live(mid)
+        if arg.lower() == "off":
+            if self.take:
+                return self.cmd_release("", mid, files)
+            self.state.set(route="claude")
+            return self.say("🔀 Messages now go to headless Claude (TharOS jobs).", mid)
+        name = live.safe_name(arg)
+        if not live.get(name):
+            return self.say(f"No live session called <b>{esc(name)}</b>. Send /live to list them.", mid)
+        self.state.set(route=f"live:{name}")
+        self.say(f"🔀 Now chatting with live session <b>{esc(name)}</b>. Your messages go straight into that "
+                 f"Claude terminal. /live off to switch back.", mid)
+
+    def cmd_takeit(self, arg, mid, files):
+        a = arg.strip()
+        if a.lower() in ("off", "release", "stop", "done"):
+            return self.cmd_release("", mid, files)
+        sessions = cs.list_live_sessions()
+        if not sessions:
+            return self.say("No Claude Code sessions are running on the PC. Open Claude Code in a terminal first.", mid)
+        if not a:
+            if len(sessions) == 1:
+                return self.start_take(sessions[0], mid)
+            self.show_live(mid)
+            return self.say("Several sessions are running: send /takeit &lt;n&gt; with a number from the list.", mid)
+        if a.isdigit():
+            lst = self.state.get("last_live", []) or [{"pid": s.pid} for s in sessions]
+            n = int(a)
+            if not 1 <= n <= len(lst):
+                return self.say("No session with that number. Send /live for the list.", mid)
+            target = next((s for s in sessions if s.pid == lst[n - 1]["pid"]), None)
+            if target is None:
+                return self.say("That session has closed. Send /live for a fresh list.", mid)
+            return self.start_take(target, mid)
+        low = a.lower()
+        target = (next((s for s in sessions if s.sid and s.sid.startswith(low)), None)
+                  or next((s for s in sessions if low in s.project.lower()), None)
+                  or next((s for s in sessions if low in s.title.lower()), None))
+        if target is None:
+            return self.say(f"No running session matches <code>{esc(a)}</code>. Send /live for the list.", mid)
+        self.start_take(target, mid)
+
+    def cmd_release(self, arg, mid, files):
+        if not self.take:
+            self.state.set(route="claude", take=None)
+            return self.say("Not controlling any session. /live lists them.", mid)
+        name = self.take.s.project
+        self.take.stop()
+        self.take = None
+        self.state.set(route="claude", take=None)
+        self.say(f"🔓 Released <b>{esc(name)}</b>. It keeps running on the PC; your messages go to "
+                 "headless Claude jobs again.", mid)
+
+    def cmd_key(self, arg, mid, files):
+        if not self.take:
+            return self.say("Take a session first: /live, then /takeit &lt;n&gt;.", mid)
+        keys = valid_keys(arg.split())
+        if not keys:
+            return self.say("Usage: /key esc · /key 1 · /key 2 · /key 3 · /key enter · /key up · /key down · "
+                            "/key tab · /key shift+tab · /key backspace\nSeveral at once: /key down enter", mid)
+        ok, err = self.take.press(keys)
+        if ok:
+            self.react(mid, "👌")
+        else:
+            self.say(f"⚠️ Couldn't press keys in <b>{esc(self.take.s.project)}</b>: {esc(err)}", mid)
+
+    def cmd_to(self, arg, mid, files):
+        name, _, text = arg.partition(" ")
+        if not name or not text.strip():
+            return self.say("Usage: /to &lt;live-session&gt; &lt;message&gt;", mid)
+        if not live.get(name):
+            return self.say(f"No live session called <b>{esc(name)}</b>.", mid)
+        self.deliver_live(live.safe_name(name), text.strip(), files, mid)
+
+    def cmd_restart(self, arg, mid, files):
+        self.say("♻️ Restarting TharOS…", mid)
+        self.exit_code = EXIT_RESTART
+        if self.current:
+            self.current.kill()
+        self.stop_event.set()
+
+    def cmd_shutdown(self, arg, mid, files):
+        if arg.lower() != "confirm":
+            return self.say("⚠️ This stops TharOS until the PC is restarted or you start it locally. "
+                            "Send <code>/shutdown confirm</code> to proceed.", mid)
+        self.say("🔴 TharOS shutting down. Bye!", mid)
+        self.exit_code = EXIT_SHUTDOWN
+        if self.current:
+            self.current.kill()
+        self.stop_event.set()
+
+
+# --------------------------------------------------------------------------- entry points
+
+def run_bot() -> int:
+    setup_logging("tharos")
+    lock = single_instance(LOCK_PORT_BOT)
+    if lock is None:
+        log.error("Another TharOS bot instance is already running.")
+        return EXIT_SHUTDOWN
+    cfg = load_config()
+    log.info("TharOS v%s starting (claude=%s, owner=%s)", __version__, cfg.claude_bin, cfg.owner_id)
+    return TharOS(cfg).run()
+
+
+def supervise() -> int:
+    setup_logging("supervisor")
+    lock = single_instance(LOCK_PORT_SUPERVISOR)
+    if lock is None:
+        print("TharOS supervisor is already running.")
+        return 0
+    backoff = 5
+    while True:
+        started = time.time()
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--run"],
+                                 cwd=str(ROOT), creationflags=CREATE_NO_WINDOW)
+        log.info("bot started pid=%s", child.pid)
+        code = child.wait()
+        log.info("bot exited code=%s", code)
+        if code == EXIT_SHUTDOWN:
+            return 0
+        if code == EXIT_RESTART:
+            backoff = 5
+            continue
+        backoff = 5 if time.time() - started > 300 else min(backoff * 2, 300)
+        time.sleep(backoff)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="TharOS Telegram <-> Claude Code bridge")
+    ap.add_argument("--run", action="store_true", help="run the bot directly (no supervisor)")
+    args = ap.parse_args()
+    return run_bot() if args.run else supervise()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
