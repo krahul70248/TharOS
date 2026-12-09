@@ -22,6 +22,8 @@ from .console_input import KEYS
 from .formatting import esc, fmt_duration
 
 log = logging.getLogger("tharos.takeover")
+# Under the progress message while the session works (the final edit drops them).
+WORKING_BUTTONS = [[("⎋ Interrupt", "/key esc"), ("📸 Screen", "/screenshot")]]
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -98,7 +100,7 @@ class TakeOver:
             return
         self.turn = {"started": time.time(), "steps": 0, "last_tool": "", "last_text": "", "final": [],
                      "status_id": None, "last_html": "", "last_edit": 0.0, "source": source}
-        self.turn["status_id"] = self._say(self._render(), silent=True)
+        self.turn["status_id"] = self._say(self._render(), silent=True, buttons=WORKING_BUTTONS)
 
     def _render(self, headline: str = "⏳ Working") -> str:
         t = self.turn or {}
@@ -183,8 +185,9 @@ class TakeOver:
             self.pending_prompt = n
             tool = f"\n🔧 {esc(self.turn['last_tool'])}" if self.turn and self.turn.get("last_tool") else ""
             self._say(f"🔔 <b>{esc(self.s.project)}</b>: {esc(msg)}{tool}\n\n"
-                           "Answer with /key 1 (yes) · /key 2 (yes, don't ask again) · /key esc (no)\n"
-                           "/screenshot shows the prompt if the terminal is visible.")
+                      "Answer below (or /key 1 · /key 2 · /key esc). 📸 shows the prompt on screen.",
+                      buttons=[[("✅ Yes", "!/key 1"), ("✅ Always", "!/key 2"), ("❌ No", "!/key esc")],
+                               [("📸 Screen", "/screenshot")]])
 
     def _loop(self) -> None:
         last_reg = 0.0
@@ -205,7 +208,7 @@ class TakeOver:
                 if t and now - t["last_edit"] >= 4:
                     html = self._render()
                     if html != t["last_html"]:
-                        self.owner.edit(t["status_id"], html)
+                        self.owner.edit(t["status_id"], html, WORKING_BUTTONS)
                         t["last_html"] = html
                     t["last_edit"] = now
             except Exception:

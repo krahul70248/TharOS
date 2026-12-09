@@ -9,10 +9,20 @@ from .telegram_api import Bot, TelegramError
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 
 
+def keyboard(buttons) -> dict | None:
+    """Inline keyboard from rows of (label, data): data is a command the bot runs on tap
+    ("/takeit pid:123"), "!"-prefixed to remove the buttons once used. None = no buttons."""
+    if not buttons:
+        return None
+    return {"inline_keyboard": [[{"text": t, "callback_data": d[:64]} for t, d in row] for row in buttons if row]}
+
+
 def send_html(bot: Bot, chat_id: int, html_text: str, reply_to: int | None = None,
-              silent: bool = False, plain_fallback: str | None = None) -> int | None:
+              silent: bool = False, plain_fallback: str | None = None, buttons=None) -> int | None:
     params = {"chat_id": chat_id, "text": html_text, "parse_mode": "HTML",
               "disable_web_page_preview": True, "disable_notification": silent}
+    if buttons:
+        params["reply_markup"] = keyboard(buttons)
     if reply_to:
         params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     try:
@@ -44,10 +54,14 @@ def send_markdown(bot: Bot, chat_id: int, md: str, reply_to: int | None = None,
     return ids
 
 
-def edit_html(bot: Bot, chat_id: int, message_id: int, html_text: str) -> None:
+def edit_html(bot: Bot, chat_id: int, message_id: int, html_text: str, buttons=None) -> None:
+    """Edit a message. Its buttons are kept only if passed again (an edit without them removes them)."""
+    params = {"chat_id": chat_id, "message_id": message_id, "text": html_text,
+              "parse_mode": "HTML", "disable_web_page_preview": True}
+    if buttons:
+        params["reply_markup"] = keyboard(buttons)
     try:
-        bot.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": html_text,
-                                     "parse_mode": "HTML", "disable_web_page_preview": True}, retries=1)
+        bot.call("editMessageText", params, retries=1)
     except TelegramError as e:
         if "not modified" not in str(e).lower():
             raise

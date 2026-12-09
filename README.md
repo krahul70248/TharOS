@@ -11,7 +11,7 @@ Owner-locked: only the paired Telegram account is obeyed.
 | Ask Claude to do anything on the PC | Just send a message. A headless Claude Code job runs in the current folder, streams progress, then replies. The conversation continues until `/new`. |
 | Work in a specific project | `/projects` → `/cd 3` (or `/cd D:/Projects/X`) |
 | Continue a session you started at the desk | `/recent` → `/resume 2` |
-| Control a Claude terminal that's open right now | `/live` → `/takeit 2`. Your messages are typed into it, replies come back. `/thar <msg>` asks TharOS instead. `/key esc`, `/key 1` for prompts, `/release` to hand back |
+| Control a Claude terminal that's open right now | `/live` → tap the session (or `/takeit 2`). Your messages are typed into it, replies come back. `/thar <msg>` asks TharOS instead. `/key esc`, `/key 1` for prompts, `/release` to hand back |
 | Ask about anything said earlier | TharOS searches the whole chat history (`state/history.db`) before answering. `python tharos_history.py search "<words>"` from a terminal |
 | Get told when Claude finishes or needs you | Automatic via Claude Code hooks. `/notify on|off` |
 | Check the PC | `/status` (CPU/RAM/disk/GPU/battery/jobs), `/screenshot`, `/camera` (webcam photo; `/camera list`, `/camera <n>`) |

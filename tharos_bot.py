@@ -61,7 +61,7 @@ Just type a message and Claude Code works on it on your PC. The conversation con
 /model [opus|sonnet|haiku|default] · /effort [low…max|default]
 
 <b>Files &amp; folders</b>
-/projects: list projects, then /cd &lt;n&gt;
+/projects: list projects (tap one to work there)
 /cd &lt;path&gt; · /pwd · /ls [path]
 /get &lt;path&gt;: download a file from the PC
 Send a file or photo to upload it (the caption becomes the prompt)
@@ -98,6 +98,14 @@ TAKE_BRIEF = (
     "are working on, capture it yourself first (e.g. a headless browser), then send the image. When you need "
     "the owner to choose, use AskUserQuestion: they answer it as a poll on Telegram.]"
 )
+
+# Buttons shown in several places (rows of (label, command); "!" = remove the buttons once tapped).
+TAKE_BUTTONS = [[("⎋ Esc", "/key esc"), ("📸 Screen", "/screenshot"), ("🔓 Release", "!/release")]]
+PROMPT_BUTTONS = [[("✅ Yes", "!/key 1"), ("✅ Always", "!/key 2"), ("❌ No", "!/key esc")]]
+LIVE_BUTTON = [[("🖥 Running sessions", "/live")]]
+JOB_BUTTONS = [[("🛑 Stop", "!/stop")]]
+HELP_BUTTONS = [[("🖥 Sessions", "/live"), ("📊 Status", "/status"), ("📸 Screen", "/screenshot")],
+                [("📂 Projects", "/projects"), ("🧠 Model", "/model"), ("🔐 Mode", "/mode")]]
 
 BOT_COMMANDS = [
     ("help", "Show commands"), ("status", "PC + Claude status"), ("new", "Start a fresh Claude session"),
@@ -194,11 +202,12 @@ class TharOS:
     # Every message is recorded in the ledger (tharos/ledger.py) with where it came from, so a reply
     # to it later can be understood. `source` defaults to TharOS itself.
     def say(self, html_text: str, reply_to: int | None = None, silent: bool = False,
-            source: dict | None = None) -> int | None:
+            source: dict | None = None, buttons=None) -> int | None:
+        """Send HTML. buttons: rows of (label, command) shown under the message (tharos/messaging.keyboard)."""
         if self.owner is None:
             return None
         try:
-            mid = send_html(self.bot, self.owner, html_text, reply_to, silent)
+            mid = send_html(self.bot, self.owner, html_text, reply_to, silent, buttons=buttons)
         except TelegramError as e:
             log.error("send failed: %s", e)
             return None
@@ -220,11 +229,11 @@ class TharOS:
         ledger.record(mid, "out", source, caption or "", files=[str(path)])
         return mid
 
-    def edit(self, message_id: int | None, html_text: str) -> None:
+    def edit(self, message_id: int | None, html_text: str, buttons=None) -> None:
         if not message_id:
             return
         try:
-            edit_html(self.bot, self.owner, message_id, html_text)
+            edit_html(self.bot, self.owner, message_id, html_text, buttons)
         except TelegramError as e:
             log.debug("edit failed: %s", e)
 
@@ -269,7 +278,7 @@ class TharOS:
         while not self.stop_event.is_set():
             try:
                 updates = self.bot.call("getUpdates", {"offset": offset, "timeout": 30,
-                                                       "allowed_updates": ["message", "edited_message", "poll_answer"]},
+                                                       "allowed_updates": ["message", "edited_message", "poll_answer", "callback_query"]},
                                         timeout=45, retries=0)
                 conflict_warned = False
             except TelegramError as e:
@@ -300,8 +309,10 @@ class TharOS:
     def handle_update(self, upd: dict) -> None:
         if upd.get("poll_answer"):
             return self.on_poll_answer(upd["poll_answer"])
+        if upd.get("callback_query"):
+            return self.on_button(upd["callback_query"])
         msg = upd.get("message") or upd.get("edited_message")
-        if not msg:
+        if not msg or msg.get("pinned_message"):  # the "pinned a message" notice for the session pin
             return
         user = msg.get("from") or {}
         chat = msg.get("chat") or {}
@@ -326,19 +337,7 @@ class TharOS:
                     return
                 return self.ask_tharos(arg.strip(), files, mid, reply)
             ledger.record(mid, "in", {"kind": "user"}, text, files, rto, routed="command")
-            taking = self.state.get("route") == "take"
-            if text.startswith("//") and taking:   # "//model sonnet" -> "/model sonnet" typed into the session
-                return self.take_message(text[1:], files, mid)
-            cmd = head[1:].split("@")[0].lower()
-            handler = getattr(self, f"cmd_{cmd}", None)
-            if handler:
-                log.info("command /%s %s", cmd, arg[:80])
-                handler(arg.strip(), mid, files)
-            elif taking:                           # not a TharOS command: a Claude Code slash command for the session
-                self.take_message(text, files, mid)
-            else:
-                self.say(f"Unknown command <code>/{esc(cmd)}</code>. Send /help", mid)
-            return
+            return self.run_command(text, mid, files)
         if voice:                              # talk by voice: transcribed off the polling thread, then routed
             self.voice_jobs.put((mid, files, voice, text, reply, None))
             return
@@ -352,6 +351,46 @@ class TharOS:
         if not text:
             return
         self.dispatch_text(text, files, mid, reply)
+
+    def run_command(self, text: str, mid: int | None, files: list[str]) -> None:
+        """Run a /command, typed or from a button."""
+        head, arg = (re.split(r"\s+", text, maxsplit=1) + [""])[:2]
+        taking = self.state.get("route") == "take"
+        if text.startswith("//") and taking:   # "//model sonnet" -> "/model sonnet" typed into the session
+            return self.take_message(text[1:], files, mid)
+        cmd = head[1:].split("@")[0].lower()
+        handler = getattr(self, f"cmd_{cmd}", None)
+        if handler:
+            log.info("command /%s %s", cmd, arg[:80])
+            handler(arg.strip(), mid, files)
+        elif taking:                           # not a TharOS command: a Claude Code slash command for the session
+            self.take_message(text, files, mid)
+        else:
+            self.say(f"Unknown command <code>/{esc(cmd)}</code>. Send /help", mid)
+
+    # ---- buttons (inline keyboards): a tap runs the command in its data
+    def on_button(self, cq: dict) -> None:
+        if (cq.get("from") or {}).get("id") != self.owner:
+            return
+        data = cq.get("data") or ""
+        msg = cq.get("message") or {}
+        mid = msg.get("message_id")
+        try:
+            self.bot.call("answerCallbackQuery", {"callback_query_id": cq["id"]}, retries=1)
+        except TelegramError:
+            pass
+        once = data.startswith("!")
+        data = data.lstrip("!")
+        if once and mid:                       # one-shot buttons go away once used
+            try:
+                self.bot.call("editMessageReplyMarkup", {"chat_id": self.owner, "message_id": mid,
+                                                         "reply_markup": {"inline_keyboard": []}}, retries=1)
+            except TelegramError:
+                pass
+        if not data.startswith("/"):
+            return
+        log.info("button %s", data[:64])
+        self.run_command(data, mid, [])        # its reply is recorded in the ledger as usual
 
     def dispatch_text(self, text: str, files: list[str], mid: int, reply: dict | None) -> None:
         """Route a plain (non-command) message. Nothing is guessed: while a session is controlled
@@ -568,14 +607,20 @@ class TharOS:
         if not rows and not legacy:
             return self.say("No Claude Code sessions are running on the PC. Open Claude Code in a terminal "
                             "(VS Code, Windows Terminal…), then send /live again.", mid)
-        parts = []
+        parts, buttons = [], []
+        for i, s in enumerate(sessions, 1):     # one tap to take a session (by PID, so the list can't go stale)
+            if s.pid == taken:
+                buttons.append([(f"🔓 Release {s.project}"[:60], "/release")])
+            else:
+                buttons.append([(f"🎮 {i}. {s.project}"[:60], f"/takeit pid:{s.pid}")])
         if rows:
+            buttons.append([("🔄 Refresh", "/live")])
             parts.append("<b>🖥 Claude sessions running on the PC</b>\n" + "\n".join(rows)
-                         + "\n\n/takeit &lt;n&gt; to control one from here")
+                         + "\n\nTap one to control it from here")
         if legacy:
             parts.append("<b>Monitor-connected</b>: " + ", ".join(esc(m["name"]) for m in legacy)
                          + " (/live &lt;name&gt;)")
-        self.say("\n\n".join(parts), mid)
+        self.say("\n\n".join(parts), mid, buttons=buttons)
 
     def start_take(self, s: cs.LiveSession, mid: int | None) -> None:
         if self.take and self.take.s.pid == s.pid:
@@ -592,38 +637,66 @@ class TharOS:
         last = " ".join((s.last_text or "").split())
         last_html = (f"\n\n<b>Last reply</b>: <i>{esc(last[:400] + ('…' if len(last) > 400 else ''))}</i>"
                      if last else "")
-        self.say(f"🎮 <b>Took over {esc(s.project)}</b> ({esc(s.host)})"
+        took_mid = self.say(f"🎮 <b>Took over {esc(s.project)}</b> ({esc(s.host)})"
                  + (f"\n<i>{esc(s.title)}</i>" if s.title else "")
                  + f"\n{self.STATUS_LABEL.get(s.status, s.status)} · last activity "
                    f"{fmt_duration(time.time() - s.last_activity)} ago{last_html}\n\n"
                    "Your messages are now typed into that terminal, and its replies come back here.\n"
                    "<code>/thar msg</code> asks TharOS instead.\n"
                    "/key esc interrupts · /key 1 or /key 2 answers a permission prompt · /release hands it back\n"
-                   "Claude commands work too: /compact, /clear… (use //model, //status for names TharOS also has)", mid)
+                   "Claude commands work too: /compact, /clear… (use //model, //status for names TharOS also has)", mid,
+                 buttons=TAKE_BUTTONS)
+        self.update_pin(took_mid)
         if s.status == "waiting" and s.notify:
             t.pending_prompt = s.notify
             self.say(f"🔔 It's waiting on: {esc(s.notify.get('message', ''))}\n"
-                     "Answer with /key 1 (yes) · /key 2 (yes, don't ask again) · /key esc (no)")
+                     "Answer below, or with /key 1 · /key 2 · /key esc", buttons=PROMPT_BUTTONS)
+
+    def update_pin(self, new_mid: int | None = None) -> None:
+        """Keep the controlled session pinned at the top of the chat, and nothing pinned without one.
+        state.take_pin = {"mid", "pid", "project"} of the pinned message. A stale pin loses its
+        buttons too, so an old 🔓 Release can't act on a different session."""
+        pin = self.state.get("take_pin") or {}
+        want = self.take.s if self.take else None
+        if pin and (want is None or pin.get("pid") != want.pid):   # same session: keep its pin
+            for method, extra in (("unpinChatMessage", {}),
+                                  ("editMessageReplyMarkup", {"reply_markup": {"inline_keyboard": []}})):
+                try:
+                    self.bot.call(method, dict({"chat_id": self.owner, "message_id": pin["mid"]}, **extra), retries=1)
+                except TelegramError:
+                    pass
+            self.state.set(take_pin=None)
+            pin = {}
+        if want is not None and not pin and new_mid:
+            try:
+                self.bot.call("pinChatMessage", {"chat_id": self.owner, "message_id": new_mid,
+                                                 "disable_notification": True}, retries=1)
+                self.state.set(take_pin={"mid": new_mid, "pid": want.pid, "project": want.project})
+            except TelegramError as e:
+                log.warning("pin failed: %s", e)
 
     def restore_take(self) -> None:
         tk = self.state.get("take")
         if self.state.get("route") != "take" or not tk:
-            return
+            return self.update_pin()           # nothing controlled: no pin left over
         s = next((x for x in cs.list_live_sessions() if x.pid == tk.get("pid")), None)
         if s is None:
             self.state.set(route="claude", take=None)
             self.say(f"⚪ The session you were controlling ({esc(tk.get('project', '?'))}) has closed. "
                      "Messages go to headless Claude again.", silent=True)
-            return
+            return self.update_pin()
         self.take = TakeOver(self, s)
         self.take.start()
-        self.say(f"🎮 Still controlling <b>{esc(s.project)}</b>. /release to hand it back.", silent=True)
+        still = self.say(f"🎮 Still controlling <b>{esc(s.project)}</b>.", silent=True, buttons=TAKE_BUTTONS)
+        self.update_pin(still)
 
     def on_take_ended(self, take: TakeOver, why: str) -> None:
         if self.take is take:
             self.take = None
             self.state.set(route="claude", take=None)
-            self.say(f"⚪ <b>{esc(take.s.project)}</b> closed on the PC. Messages go to headless Claude again.")
+            self.say(f"⚪ <b>{esc(take.s.project)}</b> closed on the PC. Messages go to headless Claude again.",
+                     buttons=LIVE_BUTTON)
+            self.update_pin()
 
     def take_message(self, text: str, files: list[str], mid: int) -> None:
         t = self.take
@@ -632,6 +705,7 @@ class TharOS:
                 t.stop()
             self.take = None
             self.state.set(route="claude", take=None)
+            self.update_pin()
             return self.say("⚪ The session you were controlling is gone, so this message wasn't sent. "
                             "Messages go to headless Claude again: resend it, or /live.", mid)
         if t.pending_prompt:
@@ -661,7 +735,8 @@ class TharOS:
         self.pending.append(item)
         self.jobs.put(item)
         if busy:
-            self.say(f"🕒 Queued (position {len(self.pending)}). Claude is still busy; /stop cancels the current job.", mid)
+            self.say(f"🕒 Queued (position {len(self.pending)}). Claude is still busy with another job.", mid,
+                     buttons=[[("🛑 Stop current job", "!/stop"), ("🧹 Clear queue", "!/queue clear")]])
 
     def worker(self) -> None:
         while True:
@@ -704,7 +779,8 @@ class TharOS:
                         self.mode(), self.model(), self.effort())
         self.current, self.current_item = job, item
         src = {"kind": "job", "sid": sid, "cwd": cwd, "project": Path(cwd).name}
-        status_id = self.say(self.render_progress(job, "⏳ Starting"), item["mid"], silent=True, source=src)
+        status_id = self.say(self.render_progress(job, "⏳ Starting"), item["mid"], silent=True, source=src,
+                             buttons=JOB_BUTTONS)
         runner = threading.Thread(target=job.run, name="claude-job", daemon=True)
         runner.start()
 
@@ -723,7 +799,7 @@ class TharOS:
             if now - last_edit >= 4:
                 html_now = self.render_progress(job)
                 if html_now != last_html:
-                    self.edit(status_id, html_now)
+                    self.edit(status_id, html_now, JOB_BUTTONS)
                     last_html = html_now
                 last_edit = now
         timer.cancel()
@@ -770,7 +846,8 @@ class TharOS:
         if denials:
             names = sorted({d.get("tool_name", "?") for d in denials})
             self.say("🚫 Some actions were blocked by permission mode <b>" + esc(job.mode) + "</b>: "
-                     + esc(", ".join(names)) + "\nIf you trust the task: /mode bypassPermissions, then ask again.")
+                     + esc(", ".join(names)) + "\nIf you trust the task, allow everything and ask again.",
+                     buttons=[[("🔓 Allow everything (bypassPermissions)", "!/mode bypassPermissions")]])
 
     def _remember(self, sid: str, name: str, cwd: str) -> None:
         self.state.set(session_id=sid, session_name=name)
@@ -778,7 +855,7 @@ class TharOS:
 
     # =================================================================== commands
     def cmd_start(self, arg, mid, files):
-        self.say(HELP, mid)
+        self.say(HELP, mid, buttons=HELP_BUTTONS)
 
     cmd_help = cmd_start
 
@@ -821,7 +898,9 @@ class TharOS:
         self.state.set(last_list=[{"id": s["id"], "cwd": s["cwd"], "name": s["name"]} for s in items])
         rows = [f"{i}. {'▶️ ' if s['id'] == cur else ''}<b>{esc(s['name'])}</b>\n    📂 {esc(Path(s['cwd']).name)} · "
                 f"{fmt_duration(time.time() - s['last_used'])} ago" for i, s in enumerate(items, 1)]
-        self.say("<b>Telegram sessions</b>\n" + "\n".join(rows) + "\n\n/resume &lt;n&gt; to continue one", mid)
+        buttons = [[(f"{'▶️' if s['id'] == cur else '↩️'} {i}. {s['name']}"[:60], f"/resume {s['id'][:12]}")]
+                   for i, s in enumerate(items, 1)]
+        self.say("<b>Telegram sessions</b>\n" + "\n".join(rows) + "\n\nTap one to continue it", mid, buttons=buttons)
 
     def cmd_recent(self, arg, mid, files):
         items = st.recent_sessions(10)
@@ -836,14 +915,16 @@ class TharOS:
                         f"{esc(Path(s['cwd'] or '?').name)} · {fmt_duration(age)} ago · <code>{s['id'][:8]}</code>")
         self.say("<b>Recent Claude sessions on this PC</b>\n" + "\n".join(rows)
                  + "\n\n🟢 = active right now. Resuming an active terminal session from here can conflict; "
-                   "use /live for that.\n/resume &lt;n&gt; to continue one headlessly", mid)
+                   "use /live for that.\nTap one to continue it headlessly", mid,
+                 buttons=[[(f"↩️ {i}. {(s['title'] or s['id'][:8])}"[:60], f"/resume {s['id'][:12]}")]
+                          for i, s in enumerate(items, 1)])
 
     def cmd_resume(self, arg, mid, files):
         if not arg:
             return self.say("Usage: /resume &lt;n&gt; (after /sessions or /recent) or /resume &lt;session-id&gt;", mid)
         target = None
         lst = self.state.get("last_list", [])
-        if arg.isdigit() and 1 <= int(arg) <= len(lst):
+        if arg.isdigit() and len(arg) <= 3 and 1 <= int(arg) <= len(lst):   # a list number, not an id
             target = lst[int(arg) - 1]
         else:
             for s in lst + self.state.get("sessions", []):
@@ -877,14 +958,17 @@ class TharOS:
         if not waiting:
             return self.say("Queue is empty." + (" One job is running." if self.current else ""), mid)
         rows = [f"{i}. {esc(' '.join(p['prompt'].split())[:80])}" for i, p in enumerate(waiting, 1)]
-        self.say("<b>Queued</b>\n" + "\n".join(rows) + "\n\n/queue clear to drop them", mid)
+        self.say("<b>Queued</b>\n" + "\n".join(rows), mid, buttons=[[("🧹 Clear queue", "!/queue clear")]])
 
     def cmd_mode(self, arg, mid, files):
         if not arg:
-            return self.say(f"🔐 Permission mode: <b>{esc(self.mode())}</b>\nOptions: {', '.join(PERMISSION_MODES)}\n"
+            cur = self.mode()
+            modes = [(("✓ " if m == cur else "") + m, f"!/mode {m}") for m in PERMISSION_MODES]
+            return self.say(f"🔐 Permission mode: <b>{esc(cur)}</b>\n"
                             "• auto: Claude's safety classifier approves routine actions (recommended)\n"
                             "• acceptEdits: file edits OK, risky commands blocked\n"
-                            "• bypassPermissions: everything allowed (full remote control)", mid)
+                            "• bypassPermissions: everything allowed (full remote control)", mid,
+                            buttons=[modes[i:i + 2] for i in range(0, len(modes), 2)])
         match = next((m for m in PERMISSION_MODES if m.lower() == arg.lower()), None)
         if not match:
             return self.say(f"Unknown mode. Options: {', '.join(PERMISSION_MODES)}", mid)
@@ -893,13 +977,20 @@ class TharOS:
 
     def cmd_model(self, arg, mid, files):
         if not arg:
-            return self.say(f"🧠 Model: <b>{esc(self.model() or 'default (your Claude Code setting)')}</b>\n/model opus|sonnet|haiku|fable|default", mid)
+            cur = self.model()
+            opts = [("Sonnet 5.5", "claude-sonnet-5-5"), ("Opus 5.5", "claude-opus-5-5"),
+                    ("Haiku 5.5", "claude-haiku-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Default", "default")]
+            row = [(("✓ " if (v == cur or (v == "default" and not cur)) else "") + n, f"!/model {v}") for n, v in opts]
+            return self.say(f"🧠 Model for TharOS jobs: <b>{esc(cur or 'default (your Claude Code setting)')}</b>\n"
+                            "Tap one, or /model &lt;name&gt;", mid, buttons=[row[:2], row[2:4], row[4:]])
         self.state.set(model=None if arg.lower() == "default" else arg)
         self.say(f"🧠 Model → <b>{esc(self.model() or 'default')}</b>", mid)
 
     def cmd_effort(self, arg, mid, files):
         if not arg:
-            return self.say(f"Effort: <b>{esc(self.effort() or 'default')}</b>\n/effort low|medium|high|xhigh|max|default", mid)
+            cur = self.effort() or "default"
+            row = [(("✓ " if e == cur else "") + e, f"!/effort {e}") for e in ("low", "medium", "high", "xhigh", "max", "default")]
+            return self.say(f"Effort for TharOS jobs: <b>{esc(cur)}</b>", mid, buttons=[row[:3], row[3:]])
         if arg.lower() not in ("low", "medium", "high", "xhigh", "max", "default"):
             return self.say("Options: low, medium, high, xhigh, max, default", mid)
         self.state.set(effort=None if arg.lower() == "default" else arg.lower())
@@ -914,7 +1005,10 @@ class TharOS:
             return self.say(f"Can't read {esc(root)}: {esc(e)}", mid)
         self.state.set(last_projects=[str(d) for d in dirs])
         rows = [f"{i}. {esc(d.name)}" for i, d in enumerate(dirs, 1)]
-        self.say(f"<b>Projects in {esc(root)}</b> (recent first)\n" + "\n".join(rows) + "\n\n/cd &lt;n&gt; to switch", mid)
+        btns = [(f"📂 {d.name}"[:40], f"!/cd {i}") for i, d in enumerate(dirs[:12], 1)]
+        self.say(f"<b>Projects in {esc(root)}</b> (recent first)\n" + "\n".join(rows)
+                 + "\n\nTap one to work there, or /cd &lt;n&gt;", mid,
+                 buttons=[btns[i:i + 2] for i in range(0, len(btns), 2)])
 
     def cmd_cd(self, arg, mid, files):
         if not arg:
@@ -1059,8 +1153,12 @@ class TharOS:
         if not a:
             if len(sessions) == 1:
                 return self.start_take(sessions[0], mid)
-            self.show_live(mid)
-            return self.say("Several sessions are running: send /takeit &lt;n&gt; with a number from the list.", mid)
+            return self.show_live(mid)             # several: the list has a button for each
+        if a.lower().startswith("pid:") and a[4:].isdigit():   # from a /live button
+            target = next((s for s in sessions if s.pid == int(a[4:])), None)
+            if target is None:
+                return self.say("That session has closed.", mid, buttons=[[("🖥 Sessions now", "/live")]])
+            return self.start_take(target, mid)
         if a.isdigit():
             lst = self.state.get("last_live", []) or [{"pid": s.pid} for s in sessions]
             n = int(a)
@@ -1081,17 +1179,22 @@ class TharOS:
     def cmd_release(self, arg, mid, files):
         if not self.take:
             self.state.set(route="claude", take=None)
-            return self.say("Not controlling any session. /live lists them.", mid)
+            self.update_pin()
+            return self.say("Not controlling any session.", mid, buttons=LIVE_BUTTON)
+        self.release(mid)
+
+    def release(self, mid: int | None = None, why: str = "") -> None:
         name = self.take.s.project
         self.take.stop()
         self.take = None
         self.state.set(route="claude", take=None)
-        self.say(f"🔓 Released <b>{esc(name)}</b>. It keeps running on the PC; your messages go to "
-                 "headless Claude jobs again.", mid)
+        self.update_pin()
+        self.say(f"🔓 {why}{'r' if why else 'R'}eleased <b>{esc(name)}</b>. It keeps running on the PC; your messages go to "
+                 "headless Claude jobs again.", mid, buttons=LIVE_BUTTON)
 
     def cmd_key(self, arg, mid, files):
         if not self.take:
-            return self.say("Take a session first: /live, then /takeit &lt;n&gt;.", mid)
+            return self.say("Take a session first.", mid, buttons=LIVE_BUTTON)
         keys = valid_keys(arg.split())
         if not keys:
             return self.say("Usage: /key esc · /key 1 · /key 2 · /key 3 · /key enter · /key up · /key down · "
@@ -1145,8 +1248,8 @@ class TharOS:
 
     def cmd_shutdown(self, arg, mid, files):
         if arg.lower() != "confirm":
-            return self.say("⚠️ This stops TharOS until the PC is restarted or you start it locally. "
-                            "Send <code>/shutdown confirm</code> to proceed.", mid)
+            return self.say("⚠️ This stops TharOS until the PC is restarted or you start it locally.", mid,
+                            buttons=[[("🔴 Shut down", "!/shutdown confirm"), ("Cancel", "!")]])
         self.say("🔴 TharOS shutting down. Bye!", mid)
         self.exit_code = EXIT_SHUTDOWN
         if self.current:
