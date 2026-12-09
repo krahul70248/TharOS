@@ -25,11 +25,26 @@
 - Output of Claude's own slash commands (`/context`, `/cost`…) is shown only in the terminal, not the transcript: use `/screenshot` to see it.
 - Hook changes in `~/.claude/settings.json` take effect for sessions started afterwards; already-open sessions keep the hook list they started with (they still register on their next `Stop`).
 
+## Replies and routing
+- Reply to any message (TharOS's, a session's or your own) to ask about it: TharOS knows which session or project sent it and can open that session's transcript.
+- While controlling a session with `/takeit`, every message is typed into that session. Nothing is guessed. `/thar <msg>` (or a voice note that starts with "TharOS…") goes to TharOS instead. Messages typed into the session end with a short TharOS note, so it sends screenshots and files to Telegram (`tharos_notify.py`) instead of making an artifact or giving a link.
+- When no session is controlled, plain messages go to TharOS as before (`/thar` works too).
+
+## Conversation history
+- Every message, both ways, is appended to `state/ledger.jsonl` and indexed into `state/history.db` (SQLite FTS5, BM25), incrementally on each TharOS request and every 10 minutes. Over 2 MB the ledger moves to `state/history/ledger-<time>.jsonl`. Nothing is deleted.
+- Before a TharOS job runs, its prompt gets a `[TharOS context]` block: the controlled session, the replied-to message, the last 12 messages, and the earlier messages that best match the request (with their neighbours), about 2K tokens at most. The job can search further itself.
+- From a terminal: `python tharos_history.py search "<words>" [--project X] [--days N]` · `show <id> --around 5` · `recent 30` · `stats`.
+
 ## Every Claude session is part of TharOS
 - At start (and after resume or compaction) each Claude Code session gets the TharOS brief from the hook: ask for a screenshot, a file or "send it" and it arrives in your Telegram chat, tagged with the project.
 - From any terminal: `python tharos_notify.py --tag <project> --file <path>` · `--screenshot` for the whole screen · plain text as arguments.
 - Voice notes you send land in `inbox/<date>/voice_*.ogg`; `python tharos_transcribe.py <file>` turns one into text offline.
 - `THAROS_SESSION_BRIEF=0` in `.env` turns the brief off. Sessions already open get it at their next start or compaction.
+
+## Voice notes
+- A voice note (or round video) with no text is transcribed by `tharos_transcribe.py` (faster-whisper on the CPU, cached `medium.en` model, nothing leaves the PC) and then routed like a typed message. A caption is kept and the transcript is added after it. You get the transcript back (🎤) so you can see what was heard.
+- Speed: about 8 s for a short note (model load ~4 s plus ~1x real time). Transcription runs on its own thread, so commands keep working meanwhile. Notes are handled in the order sent.
+- `medium.en` is English-only. If transcription fails, the file is kept and attached to your next message, as before. Audio files (music, recordings sent as files) are not transcribed automatically.
 
 ## Settings (`.env`)
 | Key | Default | Meaning |
@@ -39,6 +54,7 @@
 | `CLAUDE_MODEL`, `CLAUDE_EFFORT` | empty | Empty = your normal Claude Code settings |
 | `JOB_TIMEOUT_MIN` | 120 | Kill runaway jobs |
 | `STOP_NOTIFY_MIN_SECONDS` | 60 | Only alert "finished" for turns longer than this |
+| `NOTIFY_IDLE` | 0 | 1 = also forward Claude Code's idle reminder "Claude is waiting for your input" |
 | `KEEP_AWAKE` | 1 | Prevent sleep while running |
 | `SHOW_COST` | 0 | Append API cost to job summaries |
 
@@ -50,6 +66,7 @@
 | Jobs fail "No conversation found" | TharOS auto-starts a new session. Use `/recent` → `/resume` with the right folder. |
 | "Actions were blocked" | Permission mode denied them. Use `/mode bypassPermissions` if you trust the task. |
 | No hook alerts | `/notify on`. Open `/hooks` once in Claude Code, or restart the session, so it reloads settings. |
+| Stop a Monitor-connected session's live link | `python tharos_live.py disable <name>`: its watcher exits and refuses to restart (tells the session not to re-arm). `register` turns it back on. |
 | Live session offline | Its Monitor expired. Ask that session to re-arm the watcher. Queued messages are kept. |
 | `/takeit`: "can't attach to its console" | The session closed, or it's a chat panel without a terminal. `/live` again. |
 | A session is missing from `/live` | `psutil` not installed and the session hasn't fired a hook yet: send it any prompt at the desk once. |

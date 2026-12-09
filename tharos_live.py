@@ -33,7 +33,14 @@ def fmt_entry(name: str, entry: dict) -> str:
 
 
 def watch(name: str, poll: float = 1.0) -> int:
+    # Monitor/console stdout may default to cp1252 on Windows; message text and "→" need UTF-8
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     name = live.safe_name(name)
+    if live.is_disabled(name):
+        print(f"TharOS live link '{name}' was turned off by the owner (they asked to stop this monitoring). "
+              "Do not re-arm this Monitor. The owner can still reach this session with /takeit.", flush=True)
+        return 0
     if not live.get(name):
         live.register(name, cwd=os.getcwd())
     inbox, cur_file = live.inbox_path(name), live.cursor_path(name)
@@ -43,6 +50,10 @@ def watch(name: str, poll: float = 1.0) -> int:
     while True:
         now = time.time()
         if now - last_hb >= 10:
+            if live.is_disabled(name):
+                print(f"TharOS live link '{name}' was turned off by the owner (they asked to stop this monitoring). "
+              "Do not re-arm this Monitor. The owner can still reach this session with /takeit.", flush=True)
+                return 0
             live.heartbeat(name)
             last_hb = now
         if inbox.exists() and inbox.stat().st_size > cursor:
@@ -74,6 +85,8 @@ def main() -> int:
     rp.add_argument("text", nargs="+")
     u = sub.add_parser("unregister")
     u.add_argument("name")
+    d = sub.add_parser("disable", help="turn a live link off: watch refuses to run until 'register' again")
+    d.add_argument("name")
     sub.add_parser("list")
     a = ap.parse_args()
 
@@ -85,6 +98,9 @@ def main() -> int:
     elif a.cmd == "reply":
         import subprocess
         return subprocess.call([sys.executable, str(ROOT / "tharos_notify.py"), "--tag", a.name, " ".join(a.text)])
+    elif a.cmd == "disable":
+        live.disable(a.name)
+        print(f"live link '{a.name}' turned off")
     elif a.cmd == "unregister":
         live.unregister(a.name)
         print(f"unregistered '{a.name}'")

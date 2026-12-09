@@ -4,7 +4,8 @@
 Registered in ~/.claude/settings.json for SessionStart, UserPromptSubmit, Notification, Stop and SessionEnd.
 - Every event: records the session (claude.exe PID, cwd, transcript, latest Notification) in
   state/claude_sessions/, which is how /live finds running terminals and /takeit sees permission prompts.
-- Notification: Claude needs your permission/input -> 🔔 alert (always, while /notify is on)
+- Notification: Claude needs your permission/input -> 🔔 alert (while /notify is on). The generic idle reminder
+  "Claude is waiting for your input" is skipped unless NOTIFY_IDLE=1 in .env.
 - Stop: a turn finished -> ✅ alert with Claude's last message, only if the turn took longer than
   STOP_NOTIFY_MIN_SECONDS (default 60s), so quick back-and-forth at the desk doesn't spam you.
 - No alerts for a session you are driving with /takeit (the bot streams it already).
@@ -12,6 +13,7 @@ Registered in ~/.claude/settings.json for SessionStart, UserPromptSubmit, Notifi
   every session on this PC knows it is part of TharOS: "send it" / a screenshot goes to the owner's
   Telegram through tharos_notify.py. THAROS_SESSION_BRIEF=0 in .env turns it off.
 Jobs started by TharOS itself (THAROS_JOB=1) get the brief but no alerts, since the bot reports those.
+Alerts carry their source (--source) so the message ledger knows which session they are about.
 Otherwise the hook prints nothing: stdout of SessionStart/UserPromptSubmit hooks goes into Claude's context.
 The hook never blocks Claude: it hands the message to a detached sender process and exits at once.
 """
@@ -76,12 +78,13 @@ def fmt(seconds: float) -> str:
     return f"{s}s" if s < 60 else (f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {s % 3600 // 60:02d}m")
 
 
-def dispatch(text: str) -> None:
+def dispatch(text: str, source: dict | None = None) -> None:
     tmp = Path(tempfile.gettempdir()) / f"tharos_{uuid.uuid4().hex}.md"
     tmp.write_text(text, encoding="utf-8")
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = str(pyw if pyw.exists() else sys.executable)
-    subprocess.Popen([exe, str(ROOT / "tharos_notify.py"), "--text-file", str(tmp), "--delete-after"],
+    extra = ["--source", json.dumps(source)] if source else []
+    subprocess.Popen([exe, str(ROOT / "tharos_notify.py"), "--text-file", str(tmp), "--delete-after", *extra],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, close_fds=True)
 
@@ -157,6 +160,8 @@ def main() -> int:
 
     if event == "Notification":
         msg = data.get("message") or "Claude needs your attention"
+        if "waiting for your input" in msg.lower() and env.get("NOTIFY_IDLE", "0") != "1":
+            return 0                           # idle reminder, not a question: skip unless NOTIFY_IDLE=1
         text = f"🔔 **{project}**: {msg}\n`session {sid}` · reply via /recent → /resume, or /live"
     elif event == "Stop":
         if data.get("stop_hook_active"):
@@ -172,8 +177,12 @@ def main() -> int:
         text = f"✅ **{project}**: Claude finished{took}\n\n{snippet}\n\n`session {sid}`"
     else:
         return 0
+    source = {"kind": "hook", "event": event, "project": project, "cwd": cwd,
+              "sid": data.get("session_id") or "", "transcript": data.get("transcript_path") or ""}
+    if entry and entry.get("pid"):
+        source["pid"] = entry["pid"]
     try:
-        dispatch(text)
+        dispatch(text, source)
     except OSError:
         pass
     return 0

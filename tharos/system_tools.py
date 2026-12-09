@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -101,6 +102,26 @@ def screenshot(out_path: Path) -> tuple[bool, str]:
     script = _SCREENSHOT_PS.replace("__OUT__", str(out_path).replace("'", "''"))
     code, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30)
     return out_path.exists(), out
+
+
+def transcribe(audio: Path, timeout: float = 300) -> tuple[bool, str]:
+    """Voice note -> text with tharos_transcribe.py (offline faster-whisper). Returns (ok, text or error)."""
+    root = Path(__file__).resolve().parent.parent
+    exe = Path(sys.executable)
+    py = exe.with_name("python.exe") if exe.with_name("python.exe").exists() else exe
+    env = dict(os.environ, PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run([str(py), str(root / "tharos_transcribe.py"), str(audio)], capture_output=True,
+                           timeout=timeout, cwd=str(root), env=env, creationflags=CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return False, f"transcription timed out after {timeout:.0f}s"
+    except OSError as e:
+        return False, str(e)
+    out = (r.stdout or b"").decode("utf-8", "replace").strip()
+    if r.returncode != 0:
+        err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return False, (err[-1] if err else f"exit code {r.returncode}")
+    return True, " ".join(out.split())
 
 
 def list_cameras() -> list[tuple[str, str]]:

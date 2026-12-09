@@ -39,6 +39,9 @@
 - **The daemon is the single Telegram poller.** Live sessions get messages through a file relay rather than polling Telegram themselves, because two pollers on one token return `409 Conflict`. The same applies to the official `telegram@claude-plugins-official` channel plugin: don't run it on this token while TharOS runs. Create a second bot if you want both.
 - **`/takeit` types into the real terminal instead of resuming the session headlessly.** A second `claude --resume` on a session that is open at the desk forks it, and the desk view never sees the new turns. Typing keeps one session, one context, and the desk in sync. The text is written in one burst, which Claude Code treats as a paste, so newlines stay newlines and only the final Enter submits.
 - **Replies come from the transcript, not the screen.** The transcript `.jsonl` has every prompt, tool call and reply, plus a `turn_duration` entry when a turn ends. Permission prompts are only visible through the `Notification` hook, which is why the hook writes a registry.
+- **Every message has a recorded source** (`state/ledger.jsonl`, `tharos/ledger.py`). Several processes append to it (the bot, `tharos_notify.py` from sessions and the hook), one short line per write. A reply is understood by looking the replied-to message id up there; a session's own sends are identified by walking up to its `claude.exe` and reading the hook registry.
+- **Routing is explicit.** While a session is controlled, plain messages are typed into it and only `/thar` reaches TharOS. The earlier model-based router (1.3.0) guessed wrong at times, so it was removed. Each typed message ends with `TAKE_BRIEF`, so sessions that never got the SessionStart brief still send screenshots and files through `tharos_notify.py`.
+- **History is kept forever and searched, not stuffed into the prompt** (`tharos/history.py`). The ledger is the append-only write log; an incremental FTS5 index (Porter stemming, BM25 with a mild recency boost) sits beside it, and big ledgers are moved to archives rather than trimmed. A TharOS job gets the recent chat plus the top keyword matches with their neighbours, capped at about 7,000 characters, and then searches more itself with `tharos_history.py`. This is how Claude Code works too: agentic keyword search, no embeddings. It costs milliseconds and no model. Embeddings could be added later as a re-ranker if keyword recall falls short.
 - **The standard library only.** No pip installs are needed. `psutil` is optional.
 - **Permission mode `auto` by default.** Claude's classifier approves routine actions. `/mode bypassPermissions` turns on full remote control when you need it.
 
@@ -49,6 +52,8 @@
 | `state.json` | offset, cwd, current session, mode/model/effort, notify, route (`claude`, `live:<name>`, `take`), `take` target, history |
 | `live/<name>.json` | live session meta + heartbeat (`last_seen`, online if < 90 s) |
 | `live/<name>.inbox.jsonl` / `.cursor` | relayed messages and the watcher's read position |
+| `ledger.jsonl` | every chat message (both ways) with its source and routing (`tharos/ledger.py`); append-only, moved to `history/` past 2 MB |
+| `history.db`, `history/ledger-*.jsonl` | FTS5 search index of the whole chat, and archived ledgers (never deleted) (`tharos/history.py`) |
 | `claude_sessions/<session-id>.json` | written by the hook: claude.exe PID, cwd, transcript, last event, pending Notification. Pruned 3 days after the process exits |
 | `screenshot.jpg`, `camera.jpg`, `last_*.txt/md` | temp outputs |
 

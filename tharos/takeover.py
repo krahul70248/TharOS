@@ -54,6 +54,14 @@ class TakeOver:
         self.pending_prompt: dict | None = None   # a permission prompt waiting for /key
         self.thread = threading.Thread(target=self._loop, name="takeover", daemon=True)
 
+    # ---- where messages come from (tharos/ledger.py)
+    def source(self) -> dict:
+        return {"kind": "take", "pid": self.s.pid, "sid": self.s.sid or "", "project": self.s.project,
+                "cwd": self.s.cwd, "transcript": self.s.transcript or ""}
+
+    def _say(self, html_text: str, **kw):
+        return self.owner.say(html_text, source=self.source(), **kw)
+
     # ---- control
     def start(self) -> None:
         self.thread.start()
@@ -90,7 +98,7 @@ class TakeOver:
             return
         self.turn = {"started": time.time(), "steps": 0, "last_tool": "", "last_text": "", "final": [],
                      "status_id": None, "last_html": "", "last_edit": 0.0, "source": source}
-        self.turn["status_id"] = self.owner.say(self._render(), silent=True)
+        self.turn["status_id"] = self._say(self._render(), silent=True)
 
     def _render(self, headline: str = "⏳ Working") -> str:
         t = self.turn or {}
@@ -113,7 +121,8 @@ class TakeOver:
         self.owner.edit(t["status_id"], f"{headline} · {took} · {t['steps']} steps\n🎮 {esc(self.s.project)}")
         reply = "\n\n".join(x for x in t["final"] if x.strip()).strip()
         if send_reply and reply:
-            self.owner.say_md(reply)
+            # Say where it comes from: the reply is the controlled session's, not TharOS's.
+            self.owner.say_md(f"🎮 **{self.s.project}**\n\n{reply}", source=self.source())
 
     # ---- transcript events
     def _handle(self, e: dict) -> None:
@@ -128,7 +137,7 @@ class TakeOver:
                 self.injected.remove(n)
             else:
                 snip = " ".join(prompt.split())
-                self.owner.say(f"🖥 <b>Typed at the PC</b> ({esc(self.s.project)}):\n<i>"
+                self._say(f"🖥 <b>Typed at the PC</b> ({esc(self.s.project)}):\n<i>"
                                f"{esc(snip[:500] + ('…' if len(snip) > 500 else ''))}</i>", silent=True)
             self._start_turn(source="desk")
             return
@@ -157,7 +166,7 @@ class TakeOver:
             new_file = not Path(tr).exists() or Path(tr).stat().st_ctime >= time.time() - 120
             self.follower.switch(tr, from_start=new_file)
             if self.s.sid and e.get("session_id") != self.s.sid:
-                self.owner.say(f"🔄 {esc(self.s.project)} started a new conversation (/clear or /resume at the PC). "
+                self._say(f"🔄 {esc(self.s.project)} started a new conversation (/clear or /resume at the PC). "
                                "Following the new one.", silent=True)
             self.s.sid, self.s.transcript = e.get("session_id"), tr
         n = e.get("notify")
@@ -168,7 +177,7 @@ class TakeOver:
                 return
             self.pending_prompt = n
             tool = f"\n🔧 {esc(self.turn['last_tool'])}" if self.turn and self.turn.get("last_tool") else ""
-            self.owner.say(f"🔔 <b>{esc(self.s.project)}</b>: {esc(msg)}{tool}\n\n"
+            self._say(f"🔔 <b>{esc(self.s.project)}</b>: {esc(msg)}{tool}\n\n"
                            "Answer with /key 1 (yes) · /key 2 (yes, don't ask again) · /key esc (no)\n"
                            "/screenshot shows the prompt if the terminal is visible.")
 

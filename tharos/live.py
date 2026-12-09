@@ -33,7 +33,22 @@ def cursor_path(name: str) -> Path:
     return LIVE_DIR / f"{safe_name(name)}.cursor"
 
 
+def disabled_path(name: str) -> Path:
+    return LIVE_DIR / f"{safe_name(name)}.disabled"
+
+
+def disable(name: str) -> None:
+    """Owner turned this live link off: `watch` refuses to run until the session registers again."""
+    unregister(name)
+    disabled_path(name).write_text(str(time.time()), encoding="utf-8")
+
+
+def is_disabled(name: str) -> bool:
+    return disabled_path(name).exists()
+
+
 def register(name: str, desc: str = "", cwd: str = "") -> dict:
+    disabled_path(name).unlink(missing_ok=True)       # an explicit register turns the link back on
     meta = {"name": safe_name(name), "desc": desc, "cwd": cwd,
             "registered_at": time.time(), "last_seen": time.time()}
     meta_path(name).write_text(json.dumps(meta, indent=2), encoding="utf-8")

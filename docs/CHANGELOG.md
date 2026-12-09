@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.5.0: 2026-12-09
+- **`/thar` replaces the guessing router.** While you control a session with `/takeit`, every plain message is typed into it. Only `/thar <msg>` (or a voice note starting with "TharOS…") goes to TharOS. The Haiku routing call and the `> msg` / `@tharos` prefixes are gone (`tharos/router.py` deleted). Without a controlled session, plain messages still go to TharOS.
+- **TharOS keeps and searches the whole conversation.** The ledger is no longer trimmed. It is indexed into `state/history.db` (SQLite FTS5, BM25, stdlib only) and archived to `state/history/` once it passes 2 MB. Each TharOS request starts with a `[TharOS context]` block: the controlled session, the replied-to message, the last 12 messages, and the earlier messages that best match the request with their neighbours. Messages typed into sessions and those sessions' replies are included, so TharOS knows what went where.
+- New `tharos_history.py` (`search`, `show`, `recent`, `stats`), which TharOS jobs use to dig deeper.
+- **Taken sessions send screenshots and files to Telegram.** Each message typed into a `/takeit` session ends with a short note: deliver images, files and reports with `tharos_notify.py --file`, not as an artifact, link or local path. App screenshots are captured first, then sent.
+- Ledger messages are kept up to 4,000 characters (was 1,500).
+
+## 1.4.1: 2026-12-09
+- Claude Code's idle reminder "Claude is waiting for your input" is no longer forwarded as a 🔔 alert (it isn't a question; ✅ finished alerts already cover long turns). `NOTIFY_IDLE=1` in `.env` brings it back. Permission prompts still alert.
+- `tharos_live.py disable <name>` turns a Monitor live link off for good: running watchers exit and new ones refuse to start, telling the session not to re-arm. `register` turns it back on. Used to stop the `research` session's link.
+
+## 1.4.0: 2026-12-09
+- **Talk to TharOS with voice notes.** A voice note (or round video) is transcribed on the PC (faster-whisper `medium.en`, offline, via `tharos_transcribe.py`), the text is echoed back as 🎤, and it is routed exactly like a typed message: a TharOS job, or the session you control with `/takeit` (through the same router). A caption is kept, with the transcript after it. Transcription runs on its own worker thread so the bot stays responsive. If it fails, the file is kept for your next message, as before.
+
+## 1.3.0: 2026-12-09
+- **TharOS knows what it sent and where it came from.** Every message in the chat, both ways, is recorded in `state/ledger.jsonl` (`tharos/ledger.py`) with its source: TharOS itself, a TharOS job, the `/takeit` session, a Claude session that ran `tharos_notify.py` (found through its `claude.exe` ancestor: project, session id, folder, transcript), a hook alert, or you (with where your message was routed).
+- **Reply to any message to ask about it.** TharOS looks the replied-to message up in the ledger and gives its job a `[TharOS context]` block: the message, its files, its source session's folder and transcript, the session you control, and the recent chat. That works for its own messages, other sessions' messages and your own earlier ones.
+- **While you control a session, TharOS checks each message first** (`tharos/router.py`). A reply to that session's message, or a follow-up of your own message to it, goes to the session; a reply to a TharOS message goes to TharOS; `> msg` forces the session and `@tharos msg` forces TharOS. Anything else gets a quick tool-less Haiku call (about 3-5 s, no saved session, hooks skipped via `THAROS_ROUTER=1`). When it picks TharOS you get a one-line reason. If the call fails it goes to the session, as before.
+- Sources are visible: replies relayed from the controlled session start with its project, TharOS job replies are labelled while a session is controlled, and `tharos_notify.py` run from a session tags it with the project unless `--tag` is given. Hook alerts pass `--source`.
+- TharOS jobs are told they are TharOS and how to use the context block.
+
 ## 1.2.0: 2026-12-09
 - **Every Claude session on the PC is part of TharOS.** The hook now prints a brief at SessionStart (new, resumed and compacted sessions), which Claude Code adds to the session's context: "send it", "send ss", a screenshot or a file goes to your Telegram through `tharos_notify.py`, tagged with the project name, never as a link or a local path. It also says a prompt may come from Telegram (`/takeit`), where your files land (`inbox/<date>/`), and never to read `.env`. Turn it off with `THAROS_SESSION_BRIEF=0` in `.env`.
 - `tharos_notify.py --screenshot` captures the whole screen and sends it (temp file deleted afterwards).
@@ -20,3 +41,6 @@
 ## 1.0.1: 2026-12-09
 - Fix `/screenshot` crashing with `UnicodeEncodeError` on Windows: the 🖥 emoji was inside the `time.strftime` format string, which Windows encodes with the locale codec. The emoji is now added outside `strftime`.
 - New `/camera` (alias `/cam`): webcam photo sent like `/screenshot`. `/camera list` lists cameras; `/camera <n>` or `/camera <name part>` picks one. Uses ffmpeg DirectShow; flags very dark images.
+
+### Fixed (live link)
+- `tharos_live.py watch` crashed with `UnicodeEncodeError` when relaying a message on a cp1252 console (the `→` in each event line). The watcher now writes UTF-8 to stdout.

@@ -11,11 +11,13 @@ Owner-locked: only the paired Telegram account is obeyed.
 | Ask Claude to do anything on the PC | Just send a message. A headless Claude Code job runs in the current folder, streams progress, then replies. The conversation continues until `/new`. |
 | Work in a specific project | `/projects` → `/cd 3` (or `/cd D:/Projects/X`) |
 | Continue a session you started at the desk | `/recent` → `/resume 2` |
-| Control a Claude terminal that's open right now | `/live` → `/takeit 2`. Your messages are typed into it, replies come back. `/key esc`, `/key 1` for prompts, `/release` to hand back |
+| Control a Claude terminal that's open right now | `/live` → `/takeit 2`. Your messages are typed into it, replies come back. `/thar <msg>` asks TharOS instead. `/key esc`, `/key 1` for prompts, `/release` to hand back |
+| Ask about anything said earlier | TharOS searches the whole chat history (`state/history.db`) before answering. `python tharos_history.py search "<words>"` from a terminal |
 | Get told when Claude finishes or needs you | Automatic via Claude Code hooks. `/notify on|off` |
 | Check the PC | `/status` (CPU/RAM/disk/GPU/battery/jobs), `/screenshot`, `/camera` (webcam photo; `/camera list`, `/camera <n>`) |
 | Run a command directly | `/sh Get-Process claude` (PowerShell) |
 | Move files | Send a file (caption = prompt) · `/get <path>` to download |
+| Talk instead of typing | Send a voice note. It's transcribed on the PC (offline Whisper), you get the text back as 🎤 …, and it's handled exactly like a typed message: TharOS job, or the session you control |
 | Control the job | `/stop`, `/queue`, `/mode`, `/model`, `/effort` |
 
 ## Quick start (already done on this PC)
@@ -38,6 +40,7 @@ powershell -File scripts\install_autostart.ps1
 | `tharos_notify.py` | CLI any script/Claude session can use to message you or send files |
 | `tharos_live.py` | Connects a live interactive Claude session via a Monitor (register / watch / reply) |
 | `tharos/claude_sessions.py` | Finds running Claude sessions (hook registry + process scan), reads transcripts |
+| `tharos/ledger.py`, `tharos/history.py`, `tharos_history.py` | every chat message with its source; full-text history index, archives and search |
 | `tharos/takeover.py`, `tharos/console_input.py` | `/takeit`: types into a session's console, streams its transcript back |
 | `hooks/claude_hook.py` | Claude Code hook (SessionStart, UserPromptSubmit, Notification, Stop, SessionEnd) → session registry + Telegram alerts |
 | `tharos/` | Library: Telegram API, Claude runner, formatting, state, live relay, PC tools |
