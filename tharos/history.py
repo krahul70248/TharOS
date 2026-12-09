@@ -68,7 +68,7 @@ def who(rec: dict) -> str:
             return f"you → session {proj}"
         if routed.startswith("live:"):
             return f"you → live session {routed[5:]}"
-        return {"tharos": "you → TharOS", "command": "you (command)",
+        return {"tharos": "you → TharOS", "command": "you (command)", "answer": "you (answer to a question)",
                 "pending files": "you (files)"}.get(routed, "you")
     kind = src.get("kind")
     proj = src.get("project") or ""

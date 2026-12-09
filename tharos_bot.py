@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from tharos import __version__  # noqa: E402
+from tharos import asks  # noqa: E402
 from tharos import claude_sessions as cs  # noqa: E402
 from tharos import control  # noqa: E402
 from tharos.control import LOCK_PORT_BOT, LOCK_PORT_SUPERVISOR  # noqa: E402
@@ -94,7 +95,8 @@ TAKE_BRIEF = (
     "To deliver a screenshot, image, file or report, send it to their Telegram, not as an artifact, link or "
     f'local path: python "{(ROOT / "tharos_notify.py").as_posix()}" --file "<absolute path>" --caption "<what it is>"'
     " (repeat --file for more; --screenshot captures the PC screen). For a screenshot of an app or page you "
-    "are working on, capture it yourself first (e.g. a headless browser), then send the image.]"
+    "are working on, capture it yourself first (e.g. a headless browser), then send the image. When you need "
+    "the owner to choose, use AskUserQuestion: they answer it as a poll on Telegram.]"
 )
 
 BOT_COMMANDS = [
@@ -163,6 +165,7 @@ class TharOS:
         self.current_item: dict | None = None
         self.take: TakeOver | None = None      # live terminal session driven via /takeit
         self.voice_jobs: queue.Queue = queue.Queue()   # voice notes waiting to be transcribed
+        self.await_text: str | None = None     # poll id whose "✍️ Other" answer you're typing (tharos/asks.py)
         self.stop_event = threading.Event()
         self.exit_code = 0
         self.started = time.time()
@@ -254,6 +257,10 @@ class TharOS:
                      f"📂 {esc(self.cwd())} · 🔐 {esc(self.mode())}", silent=True)
             self.restore_take()
         try:
+            asks.prune()
+        except Exception:
+            pass
+        try:
             cs.prune_registry()
         except Exception:
             log.exception("prune_registry failed")
@@ -262,7 +269,7 @@ class TharOS:
         while not self.stop_event.is_set():
             try:
                 updates = self.bot.call("getUpdates", {"offset": offset, "timeout": 30,
-                                                       "allowed_updates": ["message", "edited_message"]},
+                                                       "allowed_updates": ["message", "edited_message", "poll_answer"]},
                                         timeout=45, retries=0)
                 conflict_warned = False
             except TelegramError as e:
@@ -291,6 +298,8 @@ class TharOS:
         return self.exit_code
 
     def handle_update(self, upd: dict) -> None:
+        if upd.get("poll_answer"):
+            return self.on_poll_answer(upd["poll_answer"])
         msg = upd.get("message") or upd.get("edited_message")
         if not msg:
             return
@@ -346,8 +355,24 @@ class TharOS:
 
     def dispatch_text(self, text: str, files: list[str], mid: int, reply: dict | None) -> None:
         """Route a plain (non-command) message. Nothing is guessed: while a session is controlled
-        (/takeit) it goes to that session; only /thar sends a message to TharOS then."""
+        (/takeit) it goes to that session; only /thar sends a message to TharOS then.
+        Right after you pick "✍️ Other" in a question poll, the message is that answer instead."""
         rto = reply.get("mids", [None])[0] if reply else None
+        rec = None
+        if self.await_text and not files:
+            rec = asks.read(self.await_text)
+            self.await_text = None
+        elif not files:                        # a question is waiting on you: typing answers it
+            taking = self.state.get("route", "claude") == "take"
+            open_ = [a for a in asks.open_asks() if ((a.get("source") or {}).get("kind") == "take") == taking]
+            rec = min(open_, key=lambda a: a.get("asked", 0)) if open_ else None
+        if rec and rec.get("answer") is None and not rec.get("closed"):
+            asks.record_text(rec, text)
+            ledger.record(mid, "in", {"kind": "user"}, text, None, rto, routed="answer",
+                          extra={"poll_id": rec["poll_id"], "question": rec["question"]})
+            self.close_poll(rec)
+            self.react(mid, "👍")
+            return
         route = self.state.get("route", "claude")
         if route == "take":
             extra = None
@@ -376,6 +401,28 @@ class TharOS:
             log.exception("history context failed")
             ctx = ""
         self.enqueue(text or "(see the attached files)", mid, files, context=ctx)
+
+    # ---- question polls (tharos/asks.py): sessions and jobs ask, you tap
+    def on_poll_answer(self, pa: dict) -> None:
+        if (pa.get("user") or {}).get("id") != self.owner:
+            return
+        rec, outcome = asks.record_vote(pa.get("poll_id", ""), pa.get("option_ids") or [])
+        if outcome == "answered":
+            ledger.record(rec["message_id"], "in", {"kind": "user"}, rec["answer"], routed="answer",
+                          extra={"poll_id": rec["poll_id"], "question": rec["question"]})
+            self.close_poll(rec)
+        elif outcome == "other":
+            self.await_text = rec["poll_id"]
+            self.say(f"✍️ Type your answer to: <i>{esc(rec['question'])}</i>", rec["message_id"])
+        elif outcome == "unknown" and rec is None:
+            log.info("vote on an unknown poll %s", pa.get("poll_id"))
+
+    def close_poll(self, rec: dict) -> None:
+        """Close an answered poll so the chat shows what was chosen (and it can't be changed)."""
+        try:
+            self.bot.call("stopPoll", {"chat_id": self.owner, "message_id": rec["message_id"]}, retries=1)
+        except TelegramError:
+            pass
 
     # ---- what a reply refers to
     def replied_to(self, msg: dict) -> dict | None:

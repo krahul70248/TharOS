@@ -14,7 +14,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = Path.home() / ".claude" / "settings.json"
-EVENTS = ("SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd")
+EVENTS = ("SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd", "PreToolUse")
+# PreToolUse only for Claude Code's question tool: a /takeit session's questions go to Telegram as polls,
+# and the hook waits for your tap (up to 55 min), hence the long timeout.
+SPECIAL = {"PreToolUse": {"matcher": "AskUserQuestion", "timeout": 3600}}
 COMMAND = f"python {(ROOT / 'hooks' / 'claude_hook.py').as_posix()}"
 
 
@@ -44,7 +47,11 @@ def main() -> int:
                 del hooks[ev]
             changed.append(ev)
         elif not remove and not present:
-            groups.append({"hooks": [{"type": "command", "command": COMMAND, "timeout": 10}]})
+            spec = SPECIAL.get(ev, {})
+            group = {"hooks": [{"type": "command", "command": COMMAND, "timeout": spec.get("timeout", 10)}]}
+            if spec.get("matcher"):
+                group = {"matcher": spec["matcher"], **group}
+            groups.append(group)
             hooks[ev] = groups
             changed.append(ev)
     if not hooks:

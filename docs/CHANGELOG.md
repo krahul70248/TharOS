@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.0: 2026-12-09
+- **Questions arrive as Telegram polls.** When the session you control with `/takeit` asks with Claude Code's question tool (AskUserQuestion), a `PreToolUse` hook sends each question as a poll and hands your tap back as the answer, so nothing waits in the terminal. Sessions at the desk keep the normal question UI. Unanswered for 55 minutes, the tool is declined with a note to carry on or explain.
+- TharOS jobs ask the same way with the new `tharos_ask.py` (headless `claude -p` has no question tool). It waits for your answer and prints it; jobs may wait up to an hour (`BASH_MAX_TIMEOUT_MS`).
+- Every poll has "✍️ Other (type it)", and while a question is open you can also just type the answer. Several-choice questions become multiple-answer polls. Option descriptions appear in a short message above the poll. Answered polls are closed, so the chat shows the choice.
+- `scripts/install_hooks.py` registers the `PreToolUse` hook (matcher `AskUserQuestion`, 3600 s timeout). Run `setup.cmd` again, or the script, on other PCs.
+
 ## 1.6.0: 2026-12-09
 - **TharOS is a Windows app now.** `setup.cmd` installs it per user (no admin): Start menu entry, Start with Windows, a Settings > Apps entry with Uninstall (`scripts/uninstall.ps1`), and the Claude Code hooks (`scripts/install_hooks.py`, idempotent, backs up `settings.json`). It replaces the old Startup shortcut and `install_autostart.ps1` / `uninstall_autostart.ps1`.
 - **Tray icon** (`tharos_tray.pyw`) under "Show hidden icons": amber when running, grey when stopped, tooltip with status. Right-click: Start / Stop / Restart, Settings, logs, received files, the TharOS folder, Start with Windows, Quit. Left-click opens the settings. Standard library only (ctypes Win32), about 13 MB idle. The menu follows the dark/light theme.

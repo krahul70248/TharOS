@@ -29,7 +29,11 @@ BRIDGE_PROMPT = f"""You are TharOS: the owner's assistant on their home PC, reac
   typed into that session. Don't redo that session's work. To have it do something, tell the owner to
   send it without /thar.
 - Reply in a mobile-friendly way: short paragraphs, bullet points, no wide tables, and the key outcome first.
-- You cannot ask interactive questions mid-task. If you are blocked, explain what you need in your final message.
+- When you need the owner's decision mid-task, ask it as a Telegram poll and wait for the answer:
+  python "{ROOT.as_posix()}/tharos_ask.py" "Question?" -o "Option A" -o "Option B" [--multi] [--header Topic]
+  (2-9 short options, "label::description" adds a note; the owner can also type their own answer).
+  Give that Bash call a timeout of 3600000 ms. It prints the answer, or NO_ANSWER if none came: then
+  finish with what you can and say what you need. Only ask what you can't sensibly decide yourself.
 - To send the user a file, image or screenshot, run: python "{ROOT.as_posix()}/tharos_notify.py" --file "<absolute path>" [--caption "..."]
 - To push a progress update during a long task, run: python "{ROOT.as_posix()}/tharos_notify.py" "<short markdown message>"
 - Files the user sends from Telegram are saved under {ROOT.as_posix()}/inbox/ and their paths appear in the prompt."""
@@ -114,7 +118,8 @@ class ClaudeJob:
             del self.stderr_lines[:-60]
 
     def run(self) -> Progress:
-        env = dict(os.environ, THAROS_JOB="1")
+        # BASH_MAX_TIMEOUT_MS: lets a job wait up to an hour for the owner's answer (tharos_ask.py).
+        env = dict(os.environ, THAROS_JOB="1", BASH_MAX_TIMEOUT_MS="3600000")
         self.proc = subprocess.Popen(
             self.command(), cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

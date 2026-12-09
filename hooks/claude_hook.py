@@ -13,6 +13,10 @@ Registered in ~/.claude/settings.json for SessionStart, UserPromptSubmit, Notifi
   every session on this PC knows it is part of TharOS: "send it" / a screenshot goes to the owner's
   Telegram through tharos_notify.py. THAROS_SESSION_BRIEF=0 in .env turns it off.
 Jobs started by TharOS itself (THAROS_JOB=1) get the brief but no alerts, since the bot reports those.
+- PreToolUse on AskUserQuestion (registered with matcher "AskUserQuestion" and a long timeout): in
+  the session you control with /takeit, each question goes to Telegram as a poll (tharos/asks.py) and
+  your tap comes back as the tool's answer, so nothing waits in the terminal. Other sessions get the
+  normal question UI. This is the one place the hook waits, and only for that session.
 Alerts carry their source (--source) so the message ledger knows which session they are about.
 Otherwise the hook prints nothing: stdout of SessionStart/UserPromptSubmit hooks goes into Claude's context.
 The hook never blocks Claude: it hands the message to a detached sender process and exits at once.
@@ -120,11 +124,54 @@ def session_brief(data: dict) -> str | None:
                         inbox=ROOT / "inbox", tag=tag or "claude")
 
 
+ASK_TIMEOUT = 55 * 60                         # under the hook's 3600 s timeout in settings.json
+
+
+def ask_on_telegram(data: dict) -> int:
+    """PreToolUse AskUserQuestion: answer it from Telegram when this session is under /takeit."""
+    if data.get("tool_name") != "AskUserQuestion":
+        return 0
+    from tharos.state import read_state_readonly
+    state = read_state_readonly()
+    take = state.get("take") or {}
+    if state.get("route") != "take" or not take:
+        return 0                               # at the desk: the normal question UI
+    mine = bool(take.get("sid")) and take.get("sid") == data.get("session_id")
+    if not mine and take.get("pid"):
+        from tharos.claude_sessions import ancestor_claude_pid
+        mine = ancestor_claude_pid() == take.get("pid")
+    if not mine:
+        return 0
+    from tharos import asks
+    tool_input = data.get("tool_input") or {}
+    cwd = data.get("cwd") or take.get("cwd") or ""
+    project = Path(cwd).name or take.get("project") or "Claude"
+    source = {"kind": "take", "pid": take.get("pid"), "sid": data.get("session_id") or "", "project": project,
+              "cwd": cwd, "transcript": data.get("transcript_path") or ""}
+    try:
+        answers = asks.ask(tool_input.get("questions") or [], source, who=project, timeout=ASK_TIMEOUT)
+    except Exception:
+        return 0                               # Telegram unreachable: fall back to the terminal UI
+    if answers is None:
+        out = {"permissionDecision": "deny",
+               "permissionDecisionReason": "The owner is away and gets questions on Telegram, but didn't answer "
+                                           f"within {ASK_TIMEOUT // 60} minutes. Continue with your best judgement "
+                                           "if it's safe, or stop and explain what you need."}
+    else:
+        out = {"permissionDecision": "allow", "permissionDecisionReason": "answered on Telegram (TharOS)",
+               "updatedInput": dict(tool_input, answers=answers)}
+    print(json.dumps({"hookSpecificOutput": dict({"hookEventName": "PreToolUse"}, **out)}))
+    sys.stdout.flush()
+    return 0
+
+
 def main() -> int:
     try:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
     except json.JSONDecodeError:
         return 0
+    if data.get("hook_event_name") == "PreToolUse":
+        return ask_on_telegram(data)
     if data.get("hook_event_name") == "SessionStart":
         brief = session_brief(data)
         if brief:                              # added to Claude's context (new, resumed and compacted sessions)

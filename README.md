@@ -17,6 +17,7 @@ Owner-locked: only the paired Telegram account is obeyed.
 | Check the PC | `/status` (CPU/RAM/disk/GPU/battery/jobs), `/screenshot`, `/camera` (webcam photo; `/camera list`, `/camera <n>`) |
 | Run a command directly | `/sh Get-Process claude` (PowerShell) |
 | Move files | Send a file (caption = prompt) · `/get <path>` to download |
+| Answer Claude's questions | Questions from the session you control and from TharOS jobs arrive as Telegram polls: tap an option, or type your own answer |
 | Talk instead of typing | Send a voice note. It's transcribed on the PC (offline Whisper), you get the text back as 🎤 …, and it's handled exactly like a typed message: TharOS job, or the session you control |
 | Control the job | `/stop`, `/queue`, `/mode`, `/model`, `/effort` |
 
@@ -53,6 +54,7 @@ Telegram after code changes.
 | `scripts/make_exe.py` | Builds `TharOS.exe` / `TharOS Bot.exe` (renamed pythonw.exe with TharOS's name and icon) so Task Manager shows TharOS |
 | `setup.cmd`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/install_hooks.py` | Installer, uninstaller, Claude Code hook registration |
 | `assets/`, `scripts/make_icons.py` | Logo: app and tray icons, Telegram bot picture (regenerate with Pillow) |
+| `tharos_ask.py`, `tharos/asks.py` | Questions to you as Telegram polls (the `/takeit` hook and TharOS jobs use them) |
 | `tharos_notify.py` | CLI any script/Claude session can use to message you or send files |
 | `tharos_live.py` | Connects a live interactive Claude session via a Monitor (register / watch / reply) |
 | `tharos/claude_sessions.py` | Finds running Claude sessions (hook registry + process scan), reads transcripts |

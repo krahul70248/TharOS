@@ -38,6 +38,12 @@
 - While controlling a session with `/takeit`, every message is typed into that session. Nothing is guessed. `/thar <msg>` (or a voice note that starts with "TharOS…") goes to TharOS instead. Messages typed into the session end with a short TharOS note, so it sends screenshots and files to Telegram (`tharos_notify.py`) instead of making an artifact or giving a link.
 - When no session is controlled, plain messages go to TharOS as before (`/thar` works too).
 
+## Questions (polls)
+- A question from the session you control, or from a TharOS job, arrives as a poll with a short intro. Tap an option, or type your answer (or pick "✍️ Other"). The poll then closes and shows your choice.
+- Nobody answers within 55 min (session) or the job's timeout (`tharos_ask.py --timeout`, default 50 min): the poll is closed and Claude is told you didn't answer.
+- Open questions are files in `state/asks/` (pruned after 7 days). From any script: `python tharos_ask.py "Question?" -o A -o B [--multi]`.
+- If a question shows in the terminal instead, the session isn't the one under `/takeit`, or it was started before the `PreToolUse` hook was installed (hooks load when a session starts).
+
 ## Conversation history
 - Every message, both ways, is appended to `state/ledger.jsonl` and indexed into `state/history.db` (SQLite FTS5, BM25), incrementally on each TharOS request and every 10 minutes. Over 2 MB the ledger moves to `state/history/ledger-<time>.jsonl`. Nothing is deleted.
 - Before a TharOS job runs, its prompt gets a `[TharOS context]` block: the controlled session, the replied-to message, the last 12 messages, and the earlier messages that best match the request (with their neighbours), about 2K tokens at most. The job can search further itself.
