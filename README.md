@@ -217,3 +217,23 @@ TharOS can do anything on the PC that you can, so **access to your Telegram acco
 your PC**. It obeys only the paired account in a private chat, opens no inbound ports (outbound HTTPS only),
 keeps the token in a git-ignored `.env`, and defaults to Claude Code's `auto` permission mode. Turn on
 Telegram two-step verification. More in [SECURITY.md](docs/SECURITY.md).
+
+## Contributing
+
+Contributions are welcome! Bug reports, ideas and pull requests all help. Some good places to start:
+
+- **Try it on your setup** and open an issue for anything that breaks: other terminals, Windows versions,
+  keyboard layouts, multiple monitors, apps whose UI Automation tree is thin.
+- **New PC tools** for `tharos_pc.py`, or recipes for apps people use every day.
+- **Other platforms**: `/takeit` and the PC tools are Windows-only today; macOS/Linux equivalents would be great.
+- **Docs and translations.**
+
+Before opening a pull request, please run `python -m py_compile tharos/*.py *.py hooks/*.py`, test the change
+from Telegram, and add a line to [docs/CHANGELOG.md](docs/CHANGELOG.md) for anything users will notice.
+Test anything that types, clicks or clears on a window you create yourself, never on an app holding real
+documents. Keep the core on the Python standard library; optional features may use the packages in
+`requirements.txt`. For larger changes, open an issue first so we can agree on the approach.
+
+## License
+
+[MIT](LICENSE) © 2026 tharushaudana
