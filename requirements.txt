@@ -1,3 +1,9 @@
-# TharOS only needs the Python standard library.
-# Optional: richer /status (CPU, RAM, disk, battery)
-psutil>=5.9
+# TharOS's core (the bot, jobs, /takeit, polls, history, reminders, memory) needs only the Python
+# standard library. These add features; install them with:  python -m pip install -r requirements.txt
+
+psutil>=5.9          # /status details and health alerts (disk, memory, battery)
+comtypes>=1.2        # PC control: UI Automation snapshots, volume
+pywin32>=306         # PC control: instant file search through the Windows Search index
+mss>=9.0             # fast screenshots (~0.2 s)
+Pillow>=10.0         # screenshots and clipboard images
+faster-whisper>=1.0  # voice notes, transcribed offline on the PC

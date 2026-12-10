@@ -1,5 +1,9 @@
 # Changelog
 
+## Docs: 2026-12-10
+- New README: what sets TharOS apart (taking over the real desk session, questions as polls, PC control, clipboard), a comparison with typical bridges and the official Remote Control / Channels, and screenshots from the chat (`docs/images/`, names in reply quotes replaced with "You").
+- `requirements.txt` now lists the optional packages behind PC control, screenshots, clipboard images and voice notes (comtypes, pywin32, mss, Pillow, faster-whisper).
+
 ## 1.8.0: 2026-12-10
 - **TharOS operates the PC through its own tools.** Every job loads a TharOS MCP server (`tharos_pc.py`) that stays up for the job: open apps, read a window as numbered controls (Windows UI Automation), click, type (any language, emoji) and press keys by number, scroll, drag, screenshots, window actions, volume and media keys, lock / display off / sleep, and file search through the Windows Search index. A step takes milliseconds instead of 5-8 s of PowerShell + C# per step, and its tools are loaded up front and pre-approved, so there's no extra lookup or permission check. Click, type and key can return the new state in the same call.
 - **Clipboard sync, text, images and files.** `/clip` sends the PC clipboard to the chat (text, a picture, or the copied files with a button to send them). `/clip <text>`, a photo or file with caption `/clip`, or replying `/clip` to any message puts it on the PC clipboard (files paste as files in Explorer, chats and mail). `/clipsync on` sends everything you copy on the PC, silently, skipping duplicates and copies password managers mark as private.
