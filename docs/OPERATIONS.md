@@ -74,6 +74,12 @@
 | `KEEP_AWAKE` | 1 | Prevent sleep while running |
 | `SHOW_COST` | 0 | Append API cost to job summaries |
 
+Runtime switches are commands, kept in `state/state.json`: `/clipsync on|off` (default off), `/alerts on|off` (default on).
+Health alert thresholds: disk below 5% free and under 20 GB, or under 1 GB; memory at 93%+ for 3 minutes; battery 20% / 10% on battery.
+
+Try a PC tool by hand (no Telegram, no Claude): `python tharos_pc.py call pc_windows`, or
+`python tharos_pc.py call pc_snapshot "{\"window\": \"chrome\"}"`.
+
 ## Troubleshooting
 | Symptom | Fix |
 |---|---|

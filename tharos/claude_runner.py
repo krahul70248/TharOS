@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .config import ROOT
+from .config import MCP_CONFIG, ROOT, write_mcp_config
 
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -30,6 +30,21 @@ BRIDGE_PROMPT = f"""You are TharOS: the owner's assistant on their home PC, reac
 - While the owner controls a terminal session, only messages sent with /thar reach you; the rest are
   typed into that session. Don't redo that session's work. To have it do something, tell the owner to
   send it without /thar.
+- The PC is in your hands through the tharos tools (mcp__tharos__*): open apps, read a window as numbered
+  controls (pc_snapshot), click and type by number, keys, scroll, screenshots, clipboard, volume and media,
+  lock/sleep, file search, and `send` to deliver messages and files to the owner's Telegram. Use them
+  instead of writing PowerShell/C# for UI work. This is the owner's real desktop with their documents:
+  apps reopen what was open before, so check the window title and the focused field before typing or
+  clearing, never clear or overwrite text you didn't put there, and open a new blank document or tab for
+  scratch work. Ask before anything destructive or that messages other people, unless already asked.
+- Memory: the [TharOS context] block starts with what you know about the owner. When they say
+  "remember …", save it with the memory tool (one short self-contained fact, topic word); when a fact
+  changes, update it; on "forget …", delete it. You may also save, unasked, a lasting fact that will clearly
+  help next time (who a contact is, an app's chat name, where a project lives, a stated preference) and
+  mention it in one line ("🧠 Noted: …"). Don't save one-off task details, guesses, or anything secret.
+  For "what did we talk about" use the history, not memory.
+- Reminders and scheduled tasks ("remind me at 6", "every morning send me …"): use the schedule tool, and
+  confirm the time in your reply.
 - Reply in a mobile-friendly way: short paragraphs, bullet points, no wide tables, and the key outcome first.
 - When you need the owner's decision mid-task, ask it as a Telegram poll and wait for the answer:
   python "{ROOT.as_posix()}/tharos_ask.py" "Question?" -o "Option A" -o "Option B" [--multi] [--header Topic]
@@ -72,6 +87,7 @@ class Progress:
     steps: int = 0
     last_tool: str = ""
     last_text: str = ""
+    live_text: str = ""                # the reply being written, from partial messages
     session_id: str | None = None
     model: str | None = None
     result: dict | None = None
@@ -94,7 +110,13 @@ class ClaudeJob:
 
     def command(self) -> list[str]:
         cmd = [self.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
-               "--permission-mode", self.mode, "--append-system-prompt", BRIDGE_PROMPT]
+               "--include-partial-messages", "--permission-mode", self.mode,
+               "--append-system-prompt", BRIDGE_PROMPT]
+        try:
+            cmd += ["--mcp-config", str(write_mcp_config()), "--allowedTools", "mcp__tharos__*"]
+        except OSError:
+            if MCP_CONFIG.exists():
+                cmd += ["--mcp-config", str(MCP_CONFIG), "--allowedTools", "mcp__tharos__*"]
         if self.resume:
             cmd += ["--resume", self.session_id]
         else:
@@ -122,7 +144,7 @@ class ClaudeJob:
 
     def run(self) -> Progress:
         # BASH_MAX_TIMEOUT_MS: lets a job wait up to an hour for the owner's answer (tharos_ask.py).
-        env = dict(os.environ, THAROS_JOB="1", BASH_MAX_TIMEOUT_MS="3600000")
+        env = dict(os.environ, THAROS_JOB="1", BASH_MAX_TIMEOUT_MS="3600000", THAROS_SID=self.session_id)
         self.proc = subprocess.Popen(
             self.command(), cwd=self.cwd, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -160,6 +182,15 @@ class ClaudeJob:
 
     def _handle(self, ev: dict) -> None:
         kind = ev.get("type")
+        if kind == "stream_event":
+            if ev.get("parent_tool_use_id"):
+                return
+            e = ev.get("event") or {}
+            if e.get("type") == "message_start":
+                self.progress.live_text = ""
+            elif e.get("type") == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
+                self.progress.live_text += e["delta"].get("text") or ""
+            return
         if kind == "system" and ev.get("subtype") == "init":
             self.progress.session_id = ev.get("session_id") or self.progress.session_id
             self.progress.model = ev.get("model")

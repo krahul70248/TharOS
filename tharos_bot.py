@@ -9,6 +9,7 @@ Run modes:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import queue
@@ -34,6 +35,10 @@ from tharos.control import LOCK_PORT_BOT, LOCK_PORT_SUPERVISOR  # noqa: E402
 from tharos import history  # noqa: E402
 from tharos import ledger  # noqa: E402
 from tharos import live  # noqa: E402
+from tharos import memory  # noqa: E402
+from tharos import schedule  # noqa: E402
+from tharos import usage  # noqa: E402
+from tharos.health import Health  # noqa: E402
 from tharos import system_tools as st  # noqa: E402
 from tharos.claude_runner import ClaudeJob  # noqa: E402
 from tharos.takeover import TakeOver, valid_keys  # noqa: E402
@@ -85,6 +90,18 @@ to any message to ask about it
 /notify on|off: Claude Code finish/attention alerts
 /live &lt;name&gt; · /to &lt;name&gt; &lt;msg&gt;: Monitor-connected sessions
 
+<b>Clipboard (text, images, files)</b>
+/clip: get the PC clipboard here
+/clip &lt;text&gt;, a photo or file with caption /clip, or reply /clip to any message: copy it to the PC
+/clipsync on|off: send me everything I copy on the PC (passwords from password managers are skipped)
+
+<b>Memory, reminders, health</b>
+/memory: what TharOS remembers about you (tap to forget) · /remember &lt;fact&gt;
+Or just say "remember …" / "forget …" to TharOS
+/remind 18:30 call mom · /remind in 20m tea · /reminders
+For repeating ones just ask: "every weekday at 7 send me the weather"
+/alerts on|off: disk full, power cut, PC restarted · /usage: jobs, time, tokens
+
 /ping · /restart · /shutdown confirm"""
 
 # Added to every message typed into a /takeit session. That session may have started before TharOS
@@ -105,6 +122,7 @@ PROMPT_BUTTONS = [[("✅ Yes", "!/key 1"), ("✅ Always", "!/key 2"), ("❌ No",
 LIVE_BUTTON = [[("🖥 Running sessions", "/live")]]
 JOB_BUTTONS = [[("🛑 Stop", "!/stop")]]
 HELP_BUTTONS = [[("🖥 Sessions", "/live"), ("📊 Status", "/status"), ("📸 Screen", "/screenshot")],
+                [("📋 Clipboard", "/clip"), ("🧠 Memory", "/memory"), ("⏰ Reminders", "/reminders")],
                 [("📂 Projects", "/projects"), ("🧠 Model", "/model"), ("🔐 Mode", "/mode")]]
 
 BOT_COMMANDS = [
@@ -119,6 +137,10 @@ BOT_COMMANDS = [
     ("live", "Claude sessions running on the PC"), ("takeit", "Control a running Claude session"),
     ("key", "Press keys in it: esc, 1, 2…"), ("release", "Hand the session back"),
     ("to", "Message a Monitor-connected session"), ("thar", "Ask TharOS (while controlling a session)"),
+    ("clip", "PC clipboard: get it, or /clip <text> to set"), ("clipsync", "Send PC copies here: on|off"),
+    ("memory", "What TharOS remembers"), ("remember", "Remember a fact: /remember <fact>"),
+    ("remind", "Reminder: /remind 18:30 call mom"), ("reminders", "Reminders and scheduled tasks"),
+    ("usage", "Jobs, time and tokens"), ("alerts", "PC health alerts on/off"),
     ("notify", "Claude Code alerts on/off"), ("ping", "Is TharOS alive?"), ("restart", "Restart TharOS"),
 ]
 
@@ -173,6 +195,8 @@ class TharOS:
         self.current_item: dict | None = None
         self.take: TakeOver | None = None      # live terminal session driven via /takeit
         self.voice_jobs: queue.Queue = queue.Queue()   # voice notes waiting to be transcribed
+        self.fired: dict[str, dict] = {}       # reminders sent since start, by id (for their snooze buttons)
+        self.clip_own_seq = 0                  # clipboard change made by TharOS itself (/clipsync skips it)
         self.await_text: str | None = None     # poll id whose "✍️ Other" answer you're typing (tharos/asks.py)
         self.stop_event = threading.Event()
         self.exit_code = 0
@@ -261,6 +285,9 @@ class TharOS:
         threading.Thread(target=self.worker, name="claude-worker", daemon=True).start()
         threading.Thread(target=self.voice_worker, name="voice-worker", daemon=True).start()
         threading.Thread(target=self.history_worker, name="history-sync", daemon=True).start()
+        threading.Thread(target=self.scheduler_worker, name="scheduler", daemon=True).start()
+        threading.Thread(target=self.health_worker, name="health", daemon=True).start()
+        threading.Thread(target=self.clipsync_worker, name="clipsync", daemon=True).start()
         if self.owner:
             self.say(f"🟢 <b>TharOS online</b> · {esc(self.cfg.host_label)} · v{__version__}\n"
                      f"📂 {esc(self.cwd())} · 🔐 {esc(self.mode())}", silent=True)
@@ -326,6 +353,13 @@ class TharOS:
             return
         mid = msg["message_id"]
         files = self.collect_files(msg, mid)
+        rt = msg.get("reply_to_message")
+        if rt and not files and re.fullmatch(r"/clip(@\w+)?", text, flags=re.I):
+            # Reply /clip to a message: its photo or file, else its text, goes to the PC clipboard.
+            if rt.get("photo") or rt.get("document"):
+                files = self.collect_files(rt, rt["message_id"])
+            elif rt.get("text") or rt.get("caption"):
+                text = "/clip " + (rt.get("text") or rt.get("caption"))
         reply = self.replied_to(msg)
         rto = reply.get("mids", [None])[0] if reply else None
         voice = self.voice_file(msg, files)
@@ -724,13 +758,15 @@ class TharOS:
             self.say(f"⚠️ Couldn't type into <b>{esc(t.s.project)}</b>: {esc(err)}", mid)
 
     # ---- Claude jobs
-    def enqueue(self, prompt: str, mid: int, files: list[str], context: str = "") -> None:
+    def enqueue(self, prompt: str, mid: int | None, files: list[str], context: str = "",
+                kind: str = "job") -> None:
         title, prompt = prompt, context + prompt
-        attach = self.state.get("pending_files", []) + files
+        attach = (self.state.get("pending_files", []) if kind == "job" else []) + files
         if attach:
             prompt += "\n\n[Files sent from Telegram, saved on this PC:]\n" + "\n".join(f"- {p}" for p in attach)
-            self.state.set(pending_files=[])
-        item = {"prompt": prompt, "title": title, "mid": mid, "queued": time.time()}
+            if kind == "job":
+                self.state.set(pending_files=[])
+        item = {"prompt": prompt, "title": title, "mid": mid, "queued": time.time(), "kind": kind}
         busy = self.current is not None or bool(self.pending)   # a bool: the list itself grows below
         self.pending.append(item)
         self.jobs.put(item)
@@ -759,7 +795,11 @@ class TharOS:
         lines = [f"{headline} · {fmt_duration(time.time() - p.started)} · {p.steps} steps"]
         if p.last_tool:
             lines.append(f"🔧 {esc(p.last_tool)}")
-        if p.last_text:
+        live = " ".join(p.live_text.split())
+        if live and live != " ".join(p.last_text.split()):
+            # Being written right now: show its end, so the progress message reads as it streams in.
+            lines.append(f"✍️ <i>{esc(('…' if len(live) > 400 else '') + live[-400:])}</i>")
+        elif p.last_text:
             snippet = " ".join(p.last_text.split())
             lines.append(f"💬 <i>{esc(snippet[:220] + ('…' if len(snippet) > 220 else ''))}</i>")
         lines.append(f"📂 {esc(Path(job.cwd).name or job.cwd)} · 🔐 {esc(job.mode)}")
@@ -843,6 +883,7 @@ class TharOS:
                 self.send_doc(out, caption="Full reply as a file", source=src)
             except TelegramError:
                 pass
+        usage.record(res, time.time() - p.started, p.model, item.get("kind", "job"))
         denials = res.get("permission_denials") or []
         if denials:
             names = sorted({d.get("tool_name", "?") for d in denials})
@@ -1244,6 +1285,305 @@ class TharOS:
         if not live.get(name):
             return self.say(f"No live session called <b>{esc(name)}</b>.", mid)
         self.deliver_live(live.safe_name(name), text.strip(), files, mid)
+
+    # =================================================================== clipboard
+    CLIP_DIR = STATE_DIR / "clipboard"
+
+    def cmd_clip(self, arg, mid, files):
+        from tharos import clipboard as cb
+        a = arg.strip()
+        try:
+            if files:
+                kind, self.clip_own_seq = cb.set_any(files)
+                what = "Image" if kind == "image" else f"{len(files)} file{'s' if len(files) > 1 else ''}"
+                return self.say(f"📋 {what} copied to the PC clipboard: Ctrl+V pastes "
+                                f"{'it' if len(files) == 1 else 'them'}.", mid)
+            if a.lower() == "send":
+                return self.send_clip_files(mid)
+            if a:
+                self.clip_own_seq = cb.set_text(a)
+                return self.say(f"📋 Copied to the PC clipboard ({len(a)} characters).", mid)
+            self.CLIP_DIR.mkdir(parents=True, exist_ok=True)
+            self.push_clip(cb.read(self.CLIP_DIR), mid)
+        except Exception as e:
+            log.exception("clipboard")
+            self.say(f"⚠️ Clipboard: {esc(e)}", mid)
+
+    def push_clip(self, got: dict, mid: int | None = None, silent: bool = False) -> None:
+        """Send what was read from the PC clipboard to the chat."""
+        kind = got.get("kind")
+        if kind == "text":
+            t = got["text"]
+            if len(t) <= 3500:
+                self.say(f"📋 <b>PC clipboard</b>\n<pre>{esc(t)}</pre>", mid, silent=silent)
+            else:
+                out = self.CLIP_DIR / "clipboard.txt"
+                out.write_text(t, encoding="utf-8")
+                self.send_doc(out, caption=f"📋 PC clipboard ({len(t)} characters)", reply_to=mid, as_photo=False)
+        elif kind == "image":
+            self.send_doc(got["path"], caption=f"📋 PC clipboard image ({got['size'][0]}×{got['size'][1]})",
+                          reply_to=mid, as_photo=True)
+        elif kind == "files":
+            names = "\n".join(f"• {esc(Path(f).name)}" for f in got["files"][:20])
+            more = f"\n… and {len(got['files']) - 20} more" if len(got["files"]) > 20 else ""
+            self.say(f"📋 <b>Files on the PC clipboard</b>\n{names}{more}", mid, silent=silent,
+                     buttons=[[("📤 Send them here", "!/clip send")]])
+        elif mid:
+            self.say("📋 The PC clipboard is empty.", mid)
+
+    def send_clip_files(self, mid) -> None:
+        from tharos import clipboard as cb
+        got = cb.read(self.CLIP_DIR)
+        if got.get("kind") != "files":
+            return self.say("📋 There are no files on the PC clipboard now.", mid)
+        sent = 0
+        for f in got["files"][:10]:
+            p = Path(f)
+            if p.is_dir():
+                self.say(f"📁 {esc(p.name)} is a folder: zip it first, or /get a file inside.", mid)
+                continue
+            try:
+                self.send_doc(p, caption=f"📋 {p.name}", as_photo=False)
+                sent += 1
+            except (TelegramError, OSError) as e:
+                self.say(f"⚠️ {esc(p.name)}: {esc(e)}", mid)
+        if len(got["files"]) > 10:
+            self.say(f"Sent the first 10 of {len(got['files'])} files.", mid)
+
+    def cmd_clipsync(self, arg, mid, files):
+        if arg.lower() in ("on", "off"):
+            self.state.set(clipsync=arg.lower() == "on")
+        on = bool(self.state.get("clipsync", False))
+        self.say(f"📋 Clipboard sync is <b>{'ON' if on else 'OFF'}</b>.\n"
+                 + ("Everything you copy on the PC (text, images, files) comes here. Copies that password "
+                    "managers mark as private are skipped." if on else
+                    "Turn it on to get everything you copy on the PC here.")
+                 + "\nTo copy to the PC: /clip &lt;text&gt;, a photo or file with caption /clip, or reply /clip.",
+                 mid, buttons=[[("Turn off" if on else "Turn on", f"!/clipsync {'off' if on else 'on'}")]])
+
+    def clipsync_worker(self) -> None:
+        """While /clipsync is on, send each new PC clipboard copy to the chat (once it settles)."""
+        try:
+            from tharos import clipboard as cb
+        except Exception:
+            return
+        import hashlib
+        last_seq, last_hash = cb.sequence(), None
+        while not self.stop_event.wait(1.0):
+            try:
+                seq = cb.sequence()
+                if not self.state.get("clipsync", False) or seq == last_seq:
+                    last_seq = seq
+                    continue
+                time.sleep(0.8)                         # apps write several formats one after another
+                if cb.sequence() != seq:
+                    continue
+                last_seq = seq
+                if seq == self.clip_own_seq or cb.is_private():
+                    continue
+                self.CLIP_DIR.mkdir(parents=True, exist_ok=True)
+                for old in self.CLIP_DIR.glob("clipboard_*.png"):
+                    if time.time() - old.stat().st_mtime > 86400:
+                        old.unlink(missing_ok=True)
+                got = cb.read(self.CLIP_DIR)
+                if got["kind"] == "image":
+                    key = hashlib.sha1(Path(got["path"]).read_bytes()).hexdigest()
+                else:
+                    key = hashlib.sha1(json.dumps(got, sort_keys=True).encode()).hexdigest()
+                if got["kind"] == "empty" or key == last_hash or (got["kind"] == "text" and not got["text"].strip()):
+                    continue
+                last_hash = key
+                self.push_clip(got, silent=True)
+            except Exception:
+                log.exception("clipsync")
+                time.sleep(5)
+
+    # =================================================================== memory
+    def cmd_memory(self, arg, mid, files):
+        its = sorted(memory.items(), key=lambda i: (i.get("topic", ""), int(i["id"][1:]) if i["id"][1:].isdigit() else 0))
+        if not its:
+            return self.say("🧠 TharOS doesn't remember anything yet. Say \"remember …\" to it, or "
+                            "/remember &lt;fact&gt;.", mid)
+        rows, used = [], 0
+        for it in its:
+            r = f"• <code>{it['id']}</code> " + (f"<i>{esc(it['topic'])}</i>: " if it.get("topic") else "") + esc(it["text"])
+            if used + len(r) > 3300:
+                rows.append(f"… and {len(its) - len(rows)} more")
+                break
+            rows.append(r)
+            used += len(r)
+        btns = [(f"🗑 {it['id']}", f"!/forget {it['id']}") for it in its[:40]]
+        self.say(f"🧠 <b>What TharOS remembers</b> ({len(its)})\n" + "\n".join(rows)
+                 + "\n\nTap 🗑 to forget one, or tell TharOS what changed.", mid,
+                 buttons=[btns[i:i + 4] for i in range(0, len(btns), 4)])
+
+    def cmd_remember(self, arg, mid, files):
+        if not arg:
+            return self.say("Usage: /remember &lt;a fact&gt;, e.g. /remember my sister's WhatsApp is 'Akki'", mid)
+        try:
+            it, how = memory.add(arg, by="owner")
+        except (memory.MemoryError_, TimeoutError) as e:
+            return self.say(f"⚠️ {esc(e)}", mid)
+        self.say(("🧠 Remembered " if how == "added" else "🧠 Already known: ") + f"<code>{it['id']}</code> {esc(it['text'])}",
+                 mid, buttons=[[("🗑 Undo", f"!/forget {it['id']}")]])
+
+    def cmd_forget(self, arg, mid, files):
+        key = arg.strip().lower()
+        if key.isdigit():
+            key = "m" + key
+        if not key:
+            return self.cmd_memory("", mid, files)
+        try:
+            it = memory.delete(key)
+        except (memory.MemoryError_, TimeoutError) as e:
+            return self.say(f"⚠️ {esc(e)}", mid)
+        self.say(f"🧠 Forgot: <s>{esc(it['text'])}</s>", mid)
+
+    # =================================================================== reminders and scheduled tasks
+    @staticmethod
+    def _split_when(arg: str) -> tuple[str, str] | None:
+        """"in 20m drink water" -> ("in 20m", "drink water"); None if it doesn't start with a time.
+        Raises ScheduleError when it does, but that time has already passed today."""
+        passed = None
+        words = arg.split()
+        if words and words[0].lower() == "me":
+            words = words[1:]
+        for n in (4, 3, 2, 1):
+            if len(words) <= n:
+                continue
+            head, rest = " ".join(words[:n]), " ".join(words[n:])
+            try:
+                schedule.parse_when(head)
+            except schedule.ScheduleError as e:
+                if "passed" in str(e):
+                    passed = passed or e
+                continue
+            rest = re.sub(r"^(to|that|about)\s+", "", rest, flags=re.I)
+            return head, rest
+        if passed:
+            raise passed
+        return None
+
+    def cmd_remind(self, arg, mid, files):
+        if not arg:
+            return self.say("Usage: /remind 18:30 call mom · /remind in 20m tea · /remind tomorrow 9:00 pay bills\n"
+                            "Repeating: just ask TharOS (\"every weekday at 7 remind me to …\").", mid)
+        try:
+            got = self._split_when(arg)
+        except schedule.ScheduleError as e:
+            return self.say(f"⚠️ {esc(e)}", mid)
+        if got is None:                         # natural language, repeats: let TharOS set it up
+            return self.ask_tharos(f"Set this up with the schedule tool: {arg}", files, mid, None)
+        try:
+            it = schedule.add(got[1], got[0], by="owner")
+        except (schedule.ScheduleError, TimeoutError) as e:
+            return self.say(f"⚠️ {esc(e)}", mid)
+        self.say(f"⏰ Set for <b>{esc(schedule.describe(it))}</b>: {esc(it['text'])}", mid,
+                 buttons=[[("❌ Cancel", f"!/unremind {it['id']}")]])
+
+    def cmd_reminders(self, arg, mid, files):
+        its = schedule.items()
+        if not its:
+            return self.say("⏰ Nothing scheduled. /remind 18:30 call mom, or ask TharOS for repeating ones.", mid)
+        self.say("<b>⏰ Reminders and scheduled tasks</b>\n" + "\n".join(esc(schedule.line(i)) for i in its[:40]), mid,
+                 buttons=[[(f"❌ {i['id']}", f"!/unremind {i['id']}") for i in its[k:k + 4]]
+                          for k in range(0, min(len(its), 40), 4)])
+
+    cmd_schedule = cmd_reminders
+
+    def cmd_unremind(self, arg, mid, files):
+        key = arg.strip().lower()
+        if key.isdigit():
+            key = "s" + key
+        try:
+            it = schedule.delete(key)
+        except (schedule.ScheduleError, TimeoutError) as e:
+            return self.say(f"⚠️ {esc(e)}", mid)
+        self.say(f"❌ Cancelled: <s>{esc(it['text'][:200])}</s>", mid)
+
+    def cmd_snooze(self, arg, mid, files):
+        key, _, dur = arg.partition(" ")
+        it = self.fired.get(key.strip())
+        if it is None:
+            return self.say("That reminder is gone (TharOS restarted). Set it again with /remind.", mid)
+        try:
+            new = schedule.add(it["text"], f"in {dur.strip() or '10m'}", by="owner")
+        except schedule.ScheduleError as e:
+            return self.say(f"⚠️ {esc(e)}", mid)
+        self.say(f"⏰ Snoozed to {esc(schedule.describe(new))}.", mid, silent=True)
+
+    def scheduler_worker(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                due = schedule.take_due() if self.owner else []
+            except Exception:
+                log.exception("schedule check failed")
+                due = []
+            for it, late in due:
+                try:
+                    self.fire(it, late)
+                except Exception:
+                    log.exception("firing %s failed", it.get("id"))
+            self.stop_event.wait(15)
+
+    def fire(self, it: dict, late: float) -> None:
+        note = f" (late by {fmt_duration(late)}: the PC was off or asleep)" if late > 120 else ""
+        log.info("schedule fires %s (%s)", it["id"], it["kind"])
+        if it["kind"] == "remind":
+            self.fired[it["id"]] = it
+            self.say(f"⏰ <b>Reminder</b>{note}\n{esc(it['text'])}",
+                     buttons=[[("💤 10 min", f"!/snooze {it['id']} 10m"), ("💤 1 hour", f"!/snooze {it['id']} 1h"),
+                               ("✅ Done", "!")]])
+            return
+        m = self.say(f"🤖 <b>Scheduled task</b>{note}: {esc(it['text'][:300])}", silent=True)
+        try:
+            ctx = history.context(it["text"])
+        except Exception:
+            ctx = ""
+        self.enqueue(f"[Scheduled task {it['id']} ({schedule.describe(it)}), set up earlier by the owner: do it "
+                     f"now and reply with the result.]\n{it['text']}", m, [], context=ctx, kind="scheduled")
+
+    # =================================================================== health and usage
+    def health_worker(self) -> None:
+        h = Health()
+        try:
+            msg = h.startup_report()
+            if msg and self.owner:
+                self.say(msg)
+        except Exception:
+            log.exception("startup report failed")
+        while not self.stop_event.wait(60):
+            try:
+                h.beat()
+                if self.owner and self.state.get("alerts", True):
+                    for m in h.check():
+                        self.say(m)
+            except Exception:
+                log.exception("health check failed")
+
+    def cmd_alerts(self, arg, mid, files):
+        if arg.lower() in ("on", "off"):
+            self.state.set(alerts=arg.lower() == "on")
+        on = bool(self.state.get("alerts", True))
+        self.say(f"🩺 PC health alerts are <b>{'ON' if on else 'OFF'}</b>: disk almost full, memory pressure, "
+                 "power cut and back, low battery, and the PC restarting (and whether it shut down unexpectedly).",
+                 mid, buttons=[[("Turn off" if on else "Turn on", f"!/alerts {'off' if on else 'on'}")]])
+
+    def cmd_usage(self, arg, mid, files):
+        rows = []
+        for label, days in (("Today", 0), ("7 days", 7), ("30 days", 30)):
+            u = usage.summary(days)
+            if not u["jobs"]:
+                rows.append(f"<b>{label}</b>: no jobs")
+                continue
+            rows.append(f"<b>{label}</b>: {u['jobs']} job{'s' if u['jobs'] != 1 else ''}"
+                        + (f" ({u['scheduled']} scheduled)" if u["scheduled"] else "")
+                        + f" · {fmt_duration(u['secs'])} working · avg {u['avg_secs']:.0f}s"
+                        + f"\n    {u['tokens'] / 1e6:.2f}M tokens ({u['out'] / 1e3:.0f}K written) · ${u['cost']:.2f}"
+                        + (f" · {u['failed']} failed" if u["failed"] else ""))
+        self.say("📈 <b>TharOS usage</b>\n" + "\n".join(rows)
+                 + "\n\n<i>$ is the API price of those tokens; on a Claude plan they count toward your plan's "
+                   "limits instead.</i>", mid)
 
     def cmd_restart(self, arg, mid, files):
         self.say("♻️ Restarting TharOS…", mid)

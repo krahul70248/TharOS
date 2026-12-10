@@ -20,6 +20,30 @@ for _d in (STATE_DIR, LOG_DIR, INBOX_DIR, LIVE_DIR):
 PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions", "manual", "dontAsk", "plan")
 
 
+def console_python() -> str:
+    """python.exe beside the running interpreter. The bot itself runs on pythonw or a renamed copy of
+    it (no console streams), but tools that talk over stdin/stdout, like the MCP server, need python.exe."""
+    import sys
+    exe = Path(sys.executable)
+    py = exe.with_name("python.exe")
+    return str(py if py.exists() else exe)
+
+
+MCP_CONFIG = STATE_DIR / "mcp.json"
+
+
+def write_mcp_config() -> Path:
+    """The MCP server every TharOS job loads (tharos_pc.py). alwaysLoad keeps its tools loaded up front
+    instead of behind tool search, which would cost a model round trip before the first PC action."""
+    import json
+    cfg = {"mcpServers": {"tharos": {"type": "stdio", "command": console_python(),
+                                     "args": [str(ROOT / "tharos_pc.py")], "alwaysLoad": True}}}
+    text = json.dumps(cfg, indent=1)
+    if not MCP_CONFIG.exists() or MCP_CONFIG.read_text(encoding="utf-8") != text:
+        MCP_CONFIG.write_text(text, encoding="utf-8")
+    return MCP_CONFIG
+
+
 def load_env(path: Path = ENV_PATH) -> dict[str, str]:
     values: dict[str, str] = {}
     if path.exists():

@@ -98,7 +98,14 @@ $g.Dispose(); $bmp.Dispose()
 
 
 def screenshot(out_path: Path) -> tuple[bool, str]:
+    """All monitors as a JPEG: in-process (mss + Pillow, ~0.2 s), else PowerShell (~2.5 s)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from . import winctl
+        winctl.screenshot_file(out_path)
+        return True, ""
+    except Exception:
+        pass
     script = _SCREENSHOT_PS.replace("__OUT__", str(out_path).replace("'", "''"))
     code, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30)
     return out_path.exists(), out

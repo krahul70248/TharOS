@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.0: 2026-12-10
+- **TharOS operates the PC through its own tools.** Every job loads a TharOS MCP server (`tharos_pc.py`) that stays up for the job: open apps, read a window as numbered controls (Windows UI Automation), click, type (any language, emoji) and press keys by number, scroll, drag, screenshots, window actions, volume and media keys, lock / display off / sleep, and file search through the Windows Search index. A step takes milliseconds instead of 5-8 s of PowerShell + C# per step, and its tools are loaded up front and pre-approved, so there's no extra lookup or permission check. Click, type and key can return the new state in the same call.
+- **Clipboard sync, text, images and files.** `/clip` sends the PC clipboard to the chat (text, a picture, or the copied files with a button to send them). `/clip <text>`, a photo or file with caption `/clip`, or replying `/clip` to any message puts it on the PC clipboard (files paste as files in Explorer, chats and mail). `/clipsync on` sends everything you copy on the PC, silently, skipping duplicates and copies password managers mark as private.
+- **Memory.** Say "remember …" and TharOS keeps it; "forget …" removes it. What it knows is at the top of every request. It may also note lasting facts it learns (who a contact is, where a project lives) and says so. Passwords and codes are refused. `/memory` lists everything with 🗑 buttons; `/remember <fact>` adds one directly.
+- **Reminders and scheduled tasks.** `/remind 18:30 call mom`, `/remind in 20m tea`, `/remind tomorrow 9:00 …`, or ask TharOS for repeating ones ("every weekday at 7 send me the weather": that one runs as a TharOS job). Reminders have 💤 10 min / 1 hour snooze buttons. `/reminders` lists and cancels. Missed while the PC was off: sent late, marked so.
+- **Health alerts** (`/alerts on|off`, on by default): disk nearly full, memory pressure, power cut / power back, low battery, and "the PC restarted", saying whether Windows logged an unexpected shutdown, or "back after 2h" after sleep.
+- **`/usage`**: jobs, working time, tokens and API-price cost, today / 7 / 30 days.
+- **The reply streams into the progress message** as Claude writes it (✍️), so you can read it before it's finished.
+- **Faster Telegram calls**: one kept-alive connection per thread, about 0.2 s per call instead of 0.7 s.
+- **Faster screenshots**: `/screenshot` and `tharos_notify.py --screenshot` capture in-process (about 0.2 s instead of 2.3 s).
+- Jobs are told the date's weekday too, and the new tools' safety rules: it's your real desktop, so check the window before typing, never clear text Claude didn't write, use a blank document for scratch work.
+
 ## 1.7.1: 2026-12-10
 - **Faster replies.** TharOS no longer resumes one ever-growing session. Claude re-reads the whole session before its first step, and the TharOS session had reached 376K tokens: a plain "Hi" took 38 s, and each request spent 14-30 s before doing anything. A fresh session now starts once the last one passes 80K tokens (`SESSION_MAX_TOKENS`) or was idle 2 hours (`SESSION_IDLE_MIN`). The progress message says so ("🆕 Fresh session …"). The recent chat and the matching history still come with every request, so TharOS keeps the thread. A fresh session answers in a few seconds.
 - A session you pick with `/resume` is kept as it is, however big. `/new` and `/cd` return to automatic fresh sessions.

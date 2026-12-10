@@ -292,7 +292,14 @@ def context(query: str, reply: dict | None = None, take: dict | None = None,
             n_recent: int = 12, n_hits: int = 6, budget: int = 7000) -> str:
     """The [TharOS context] block for a TharOS job. Never raises: on any failure it gets smaller."""
     safe_sync()
-    parts = [f"Now: {time.strftime('%Y-%m-%d %H:%M')} on the owner's PC."]
+    parts = [f"Now: {time.strftime('%Y-%m-%d %H:%M %A')} on the owner's PC."]
+    try:
+        from . import memory
+        facts = memory.context_block()
+        parts.append("What you know about the owner (memory; keep it current with the memory tool):\n"
+                     + (facts or "(nothing saved yet)"))
+    except Exception:
+        pass
     if take:
         parts.append(f"The owner is controlling the Claude terminal session {take['project']} "
                      f"(folder {take.get('cwd', '?')}, transcript {take.get('transcript') or '?'})"

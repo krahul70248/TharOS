@@ -19,6 +19,12 @@ Owner-locked: only the paired Telegram account is obeyed.
 | Move files | Send a file (caption = prompt) · `/get <path>` to download |
 | Answer Claude's questions | Questions from the session you control and from TharOS jobs arrive as Telegram polls: tap an option, or type your own answer |
 | Talk instead of typing | Send a voice note. It's transcribed on the PC (offline Whisper), you get the text back as 🎤 …, and it's handled exactly like a typed message: TharOS job, or the session you control |
+| Have Claude operate the PC | Just ask ("open WhatsApp and send Suduu 'on my way'", "pause the music", "find my CV and send it"). Jobs drive Windows through the `tharos` tools: apps are read as numbered controls (UI Automation), clicked and typed into by number, in milliseconds per step |
+| Clipboard between phone and PC | `/clip` sends the PC clipboard here (text, image or files). `/clip <text>`, a photo or file with caption `/clip`, or reply `/clip` to any message puts it on the PC clipboard. `/clipsync on` sends everything you copy on the PC (password-manager copies skipped) |
+| Have TharOS remember things | Say "remember …" / "forget …", or `/remember <fact>`. `/memory` lists it all with 🗑 buttons. TharOS also notes lasting facts it learns (and tells you) |
+| Reminders and scheduled jobs | `/remind 18:30 call mom`, `/remind in 20m tea`, or ask ("every weekday at 7 send me the weather"). `/reminders` lists and cancels. Reminders have 💤 snooze buttons |
+| Know when something's wrong | Alerts for a nearly full disk, memory pressure, power cut / back, low battery, and the PC restarting (and whether Windows logged an unexpected shutdown). `/alerts on|off` |
+| See what jobs cost | `/usage`: jobs, working time, tokens today / 7 / 30 days |
 | Control the job | `/stop`, `/queue`, `/mode`, `/model`, `/effort` |
 
 ## Install
@@ -55,6 +61,9 @@ Telegram after code changes.
 | `setup.cmd`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/install_hooks.py` | Installer, uninstaller, Claude Code hook registration |
 | `assets/`, `scripts/make_icons.py` | Logo: app and tray icons, Telegram bot picture (regenerate with Pillow) |
 | `tharos_ask.py`, `tharos/asks.py` | Questions to you as Telegram polls (the `/takeit` hook and TharOS jobs use them) |
+| `tharos_pc.py` | MCP server every TharOS job loads: PC control, clipboard, `send`, memory and schedule tools |
+| `tharos/winctl.py`, `tharos/uia.py`, `tharos/clipboard.py` | Win32 windows/input/screenshots/volume/apps/file search; UI Automation snapshots; clipboard text, images and files |
+| `tharos/memory.py`, `tharos/schedule.py`, `tharos/health.py`, `tharos/usage.py` | Long-term memory, reminders and scheduled tasks, PC health alerts, job usage |
 | `tharos_notify.py` | CLI any script/Claude session can use to message you or send files |
 | `tharos_live.py` | Connects a live interactive Claude session via a Monitor (register / watch / reply) |
 | `tharos/claude_sessions.py` | Finds running Claude sessions (hook registry + process scan), reads transcripts |
