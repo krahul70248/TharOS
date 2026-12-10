@@ -5,7 +5,7 @@ Examples:
   python tharos_notify.py "Build finished ✅ — 42 tests passed"
   python tharos_notify.py --tag research "Report is ready"
   python tharos_notify.py --file D:/out/report.pdf --caption "Final PDF"
-  python tharos_notify.py --tag nvicon --screenshot --caption "Current screen"
+  python tharos_notify.py --tag my-app --screenshot --caption "Current screen"
   echo "long text" | python tharos_notify.py --stdin
 """
 from __future__ import annotations

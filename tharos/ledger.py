@@ -99,7 +99,7 @@ def recent(n: int = 8) -> list[dict]:
 
 
 def source_label(src: dict | None) -> str:
-    """A short human label: "Claude session NVICON_Web_Pixel_Designer (a1b2c3d4)"."""
+    """A short human label: "Claude session my-app (a1b2c3d4)"."""
     src = src or {}
     label = KIND_LABEL.get(src.get("kind"), src.get("kind") or "?")
     if src.get("project"):

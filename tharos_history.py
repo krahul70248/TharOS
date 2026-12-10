@@ -5,7 +5,7 @@ TharOS jobs use it when the [TharOS context] block in their prompt isn't enough.
 
 Examples:
   python tharos_history.py search "screenshot login page"
-  python tharos_history.py search "deploy" --project NVICON --days 14 --limit 20
+  python tharos_history.py search "deploy" --project my-app --days 14 --limit 20
   python tharos_history.py show 4821 --around 5     (a message id from search/recent, with its neighbours)
   python tharos_history.py recent 30
   python tharos_history.py stats

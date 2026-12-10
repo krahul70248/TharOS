@@ -59,7 +59,7 @@ def _connect() -> sqlite3.Connection:
 # --------------------------------------------------------------------------- labels
 
 def who(rec: dict) -> str:
-    """Who sent it and where it went: "you → session NVICON", "NVICON (controlled session)", "TharOS"."""
+    """Who sent it and where it went: "you → session my-app", "my-app (controlled session)", "TharOS"."""
     src = rec.get("source") or {}
     if rec.get("dir") == "in":
         routed = rec.get("routed") or ""

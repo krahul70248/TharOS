@@ -1,0 +1,50 @@
+name: Bug report
+description: Something doesn't work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please **never paste your bot token, `.env`, or owner id**. Logs are in `logs\tharos.log`; check them for private data before pasting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did (the Telegram message or command), what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - /takeit (controlling a running Claude terminal)
+        - Question polls
+        - PC control tools (tharos_pc.py)
+        - Clipboard (/clip, /clipsync)
+        - Memory, reminders, health alerts
+        - TharOS jobs (plain messages)
+        - Voice notes
+        - Install, tray, settings
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: TharOS (`/ping`), Claude Code (`claude --version`), Windows, Python
+      placeholder: TharOS 1.8.0 · Claude Code 2.1.x · Windows 11 24H2 · Python 3.12
+    validations:
+      required: true
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal (for /takeit)
+      placeholder: VS Code integrated terminal / Windows Terminal / cmd …
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: The relevant part of logs\tharos.log (remove anything private)
+      render: text

@@ -1,7 +1,7 @@
 """TharOS's long-term memory: short facts about the owner that every TharOS request starts with.
 
 History (tharos/history.py) answers "what did we say"; memory holds what should simply be known:
-who "Suduu" is on WhatsApp, which folder a project lives in, how the owner likes replies. Facts are
+who a contact is on WhatsApp, which folder a project lives in, how the owner likes replies. Facts are
 added when the owner says "remember …" (or Claude judges a fact durable and useful), changed when
 they change, and removed on "forget …" or from /memory.
 
