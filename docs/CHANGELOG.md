@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.1: 2026-12-10
+- **Faster replies.** TharOS no longer resumes one ever-growing session. Claude re-reads the whole session before its first step, and the TharOS session had reached 376K tokens: a plain "Hi" took 38 s, and each request spent 14-30 s before doing anything. A fresh session now starts once the last one passes 80K tokens (`SESSION_MAX_TOKENS`) or was idle 2 hours (`SESSION_IDLE_MIN`). The progress message says so ("🆕 Fresh session …"). The recent chat and the matching history still come with every request, so TharOS keeps the thread. A fresh session answers in a few seconds.
+- A session you pick with `/resume` is kept as it is, however big. `/new` and `/cd` return to automatic fresh sessions.
+- Fix: new TharOS sessions were named after the start of the context block ("TharOS · [TharOS context] Now: …") instead of your message.
+
 ## 1.7.0: 2026-12-09
 - **Questions arrive as Telegram polls.** When the session you control with `/takeit` asks with Claude Code's question tool (AskUserQuestion), a `PreToolUse` hook sends each question as a poll and hands your tap back as the answer, so nothing waits in the terminal. Sessions at the desk keep the normal question UI. Unanswered for 55 minutes, the tool is declined with a note to carry on or explain.
 - TharOS jobs ask the same way with the new `tharos_ask.py` (headless `claude -p` has no question tool). It waits for your answer and prints it; jobs may wait up to an hour (`BASH_MAX_TIMEOUT_MS`).

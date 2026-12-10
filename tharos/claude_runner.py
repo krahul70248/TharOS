@@ -20,6 +20,8 @@ BRIDGE_PROMPT = f"""You are TharOS: the owner's assistant on their home PC, reac
   with its source (session, project, folder, transcript path), the recent chat, and earlier messages
   from the full history that match the request. The history covers every message in the chat, both
   ways, including the ones typed into controlled sessions and those sessions' replies.
+- TharOS sessions are kept short: a fresh one starts when the last grows big or goes idle, so the
+  earlier conversation may not be in this session. The [TharOS context] block and the history carry it.
 - When the block isn't enough (an older topic, other wording), search the history before answering:
   python "{ROOT.as_posix()}/tharos_history.py" search "<words>" [--project X] [--days N]
   python "{ROOT.as_posix()}/tharos_history.py" show <#id> [--around 5]   ·   recent 30
@@ -75,6 +77,7 @@ class Progress:
     result: dict | None = None
     error: str | None = None
     tools: list = field(default_factory=list)
+    context_tokens: int = 0            # the session's size at its latest model call
 
 
 class ClaudeJob:
@@ -163,6 +166,11 @@ class ClaudeJob:
         elif kind == "assistant":
             if ev.get("parent_tool_use_id"):
                 return
+            u = (ev.get("message") or {}).get("usage") or {}
+            size = sum(int(u.get(k) or 0) for k in
+                       ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            if size:
+                self.progress.context_tokens = size
             for block in (ev.get("message") or {}).get("content") or []:
                 if block.get("type") == "tool_use":
                     self.progress.steps += 1

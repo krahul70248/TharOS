@@ -725,12 +725,12 @@ class TharOS:
 
     # ---- Claude jobs
     def enqueue(self, prompt: str, mid: int, files: list[str], context: str = "") -> None:
-        prompt = context + prompt
+        title, prompt = prompt, context + prompt
         attach = self.state.get("pending_files", []) + files
         if attach:
             prompt += "\n\n[Files sent from Telegram, saved on this PC:]\n" + "\n".join(f"- {p}" for p in attach)
             self.state.set(pending_files=[])
-        item = {"prompt": prompt, "mid": mid, "queued": time.time()}
+        item = {"prompt": prompt, "title": title, "mid": mid, "queued": time.time()}
         busy = self.current is not None or bool(self.pending)   # a bool: the list itself grows below
         self.pending.append(item)
         self.jobs.put(item)
@@ -770,16 +770,17 @@ class TharOS:
         if not os.path.isdir(cwd):
             self.say(f"⚠️ Folder not found: <code>{esc(cwd)}</code>. Use /cd.", item["mid"])
             return
+        fresh_note = self._rotate_session()
         sid = self.state.get("session_id")
         resume = bool(sid)
-        name = self.state.get("session_name") or ("TharOS · " + " ".join(item["prompt"].split())[:40])
+        name = self.state.get("session_name") or ("TharOS · " + " ".join(item.get("title", item["prompt"]).split())[:40])
         if not sid:
             sid = str(uuid.uuid4())
         job = ClaudeJob(self.cfg.claude_bin, item["prompt"], cwd, sid, resume, name,
                         self.mode(), self.model(), self.effort())
         self.current, self.current_item = job, item
         src = {"kind": "job", "sid": sid, "cwd": cwd, "project": Path(cwd).name}
-        status_id = self.say(self.render_progress(job, "⏳ Starting"), item["mid"], silent=True, source=src,
+        status_id = self.say(self.render_progress(job, "⏳ Starting") + fresh_note, item["mid"], silent=True, source=src,
                              buttons=JOB_BUTTONS)
         runner = threading.Thread(target=job.run, name="claude-job", daemon=True)
         runner.start()
@@ -810,19 +811,19 @@ class TharOS:
             why = "⏱ Timed out" if job.timed_out else "🛑 Stopped"
             self.edit(status_id, f"{why} after {took} · {p.steps} steps")
             if p.session_id:
-                self._remember(p.session_id, name, cwd)
+                self._remember(p.session_id, name, cwd, p.context_tokens)
             return
         if p.result is None:
             err = p.error or "unknown error"
             if resume and not retry and "No conversation found" in err:
-                self.state.set(session_id=None, session_name=None)
+                self.state.set(session_id=None, session_name=None, session_tokens=0, session_keep=False)
                 self.edit(status_id, "♻️ Previous session not found here. Starting a new one…")
                 return self.run_job(item, retry=True)
             self.edit(status_id, f"❌ Failed after {took}")
             self.say(f"<b>Claude error</b>\n<pre>{esc(err[-3000:])}</pre>", item["mid"], source=src)
             return
 
-        self._remember(p.session_id or sid, name, cwd)
+        self._remember(p.session_id or sid, name, cwd, p.context_tokens)
         res = p.result
         ok = not res.get("is_error") and res.get("subtype") == "success"
         meta = f" · {res.get('num_turns', '?')} turns"
@@ -849,9 +850,37 @@ class TharOS:
                      + esc(", ".join(names)) + "\nIf you trust the task, allow everything and ask again.",
                      buttons=[[("🔓 Allow everything (bypassPermissions)", "!/mode bypassPermissions")]])
 
-    def _remember(self, sid: str, name: str, cwd: str) -> None:
-        self.state.set(session_id=sid, session_name=name)
+    def _remember(self, sid: str, name: str, cwd: str, tokens: int = 0) -> None:
+        upd = {"session_id": sid, "session_name": name, "session_used": time.time()}
+        if tokens:
+            upd["session_tokens"] = tokens
+        self.state.set(**upd)
         self.state.remember_session(sid, name, cwd)
+
+    def _rotate_session(self) -> str:
+        """Start a fresh session when the current one is big or idle, and say why (else "").
+
+        Resuming makes Claude re-read the whole session before its first step: at 376K tokens a "Hi"
+        took 38 s with a cold cache. The [TharOS context] block (recent chat + history search) carries
+        the conversation over, so a small session is fast and loses nothing. A session picked with
+        /resume is kept as it is."""
+        sid = self.state.get("session_id")
+        if not sid or self.state.get("session_keep"):
+            return ""
+        tokens = int(self.state.get("session_tokens", 0) or 0)
+        used = self.state.get("session_used") or next(
+            (s.get("last_used") for s in self.state.get("sessions", []) if s.get("id") == sid), None)
+        idle_min = (time.time() - float(used or 0)) / 60
+        why = ""
+        if self.cfg.session_max_tokens and tokens >= self.cfg.session_max_tokens:
+            why = f"the last one reached {tokens // 1000}K tokens"
+        elif self.cfg.session_idle_min and used and idle_min >= self.cfg.session_idle_min:
+            why = f"the last one was idle for {fmt_duration(idle_min * 60)}"
+        if not why:
+            return ""
+        log.info("fresh session: %s (was %s)", why, sid)
+        self.state.set(session_id=None, session_name=None, session_tokens=0)
+        return f"\n🆕 Fresh session ({esc(why)}; /resume brings it back)"
 
     # =================================================================== commands
     def cmd_start(self, arg, mid, files):
@@ -887,7 +916,8 @@ class TharOS:
         self.say("\n".join(lines), mid)
 
     def cmd_new(self, arg, mid, files):
-        self.state.set(session_id=None, session_name=("TharOS · " + arg) if arg else None)
+        self.state.set(session_id=None, session_name=("TharOS · " + arg) if arg else None,
+                       session_tokens=0, session_keep=False)
         self.say(f"🆕 Your next message starts a fresh Claude session in <code>{esc(self.cwd())}</code>.", mid)
 
     def cmd_sessions(self, arg, mid, files):
@@ -935,7 +965,9 @@ class TharOS:
                 target = {"id": arg, "cwd": self.cwd(), "name": "resumed " + arg[:8]}
         if not target:
             return self.say("Couldn't find that session. Try /recent first.", mid)
-        upd = {"session_id": target["id"], "session_name": target.get("name") or target["id"][:8]}
+        # Kept as it is: no automatic fresh session until /new, /cd or a session TharOS starts itself.
+        upd = {"session_id": target["id"], "session_name": target.get("name") or target["id"][:8],
+               "session_keep": True, "session_tokens": 0}
         if target.get("cwd") and os.path.isdir(target["cwd"]):
             upd["cwd"] = target["cwd"]
         self.state.set(**upd)
@@ -1022,7 +1054,7 @@ class TharOS:
         target = target.resolve()
         if not target.is_dir():
             return self.say(f"Not a folder: <code>{esc(target)}</code>", mid)
-        self.state.set(cwd=str(target), session_id=None, session_name=None)
+        self.state.set(cwd=str(target), session_id=None, session_name=None, session_tokens=0, session_keep=False)
         self.say(f"📂 Now in <b>{esc(target)}</b>\n🆕 Next message starts a new Claude session here.", mid)
 
     def cmd_pwd(self, arg, mid, files):

@@ -15,6 +15,9 @@ DEFAULTS: dict = {
     "cwd": None,              # working dir for headless Claude jobs
     "session_id": None,       # current headless Claude session
     "session_name": None,
+    "session_tokens": 0,      # its size at the last model call (a fresh one starts past SESSION_MAX_TOKENS)
+    "session_used": None,     # when a job last ran in it (a fresh one starts after SESSION_IDLE_MIN)
+    "session_keep": False,    # picked with /resume: never replaced automatically
     "mode": None,             # permission mode override
     "model": None,
     "effort": None,

@@ -56,6 +56,8 @@ class Config:
     effort: str
     claude_bin: str
     job_timeout_min: int
+    session_max_tokens: int
+    session_idle_min: int
     keep_awake: bool
     stop_notify_min_seconds: int
     show_cost: bool
@@ -79,6 +81,10 @@ def load_config() -> Config:
         effort=env.get("CLAUDE_EFFORT", ""),
         claude_bin=_find_claude(env.get("CLAUDE_BIN", "")),
         job_timeout_min=int(env.get("JOB_TIMEOUT_MIN", "120")),
+        # A TharOS session is replaced by a fresh one past this size or idle time (0 = never).
+        # The [TharOS context] block carries the conversation over, so small sessions lose nothing.
+        session_max_tokens=int(env.get("SESSION_MAX_TOKENS", "80000")),
+        session_idle_min=int(env.get("SESSION_IDLE_MIN", "120")),
         keep_awake=env.get("KEEP_AWAKE", "1") == "1",
         stop_notify_min_seconds=int(env.get("STOP_NOTIFY_MIN_SECONDS", "60")),
         show_cost=env.get("SHOW_COST", "0") == "1",

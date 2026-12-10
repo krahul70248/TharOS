@@ -67,6 +67,8 @@
 | `PERMISSION_MODE` | `auto` | Default for jobs (`/mode` overrides at runtime) |
 | `CLAUDE_MODEL`, `CLAUDE_EFFORT` | empty | Empty = your normal Claude Code settings |
 | `JOB_TIMEOUT_MIN` | 120 | Kill runaway jobs |
+| `SESSION_MAX_TOKENS` | 80000 | Start a fresh TharOS session once the last one reached this size (0 = never). A fresh one is about 30K |
+| `SESSION_IDLE_MIN` | 120 | Start a fresh TharOS session after this many idle minutes (0 = never) |
 | `STOP_NOTIFY_MIN_SECONDS` | 60 | Only alert "finished" for turns longer than this |
 | `NOTIFY_IDLE` | 0 | 1 = also forward Claude Code's idle reminder "Claude is waiting for your input" |
 | `KEEP_AWAKE` | 1 | Prevent sleep while running |
