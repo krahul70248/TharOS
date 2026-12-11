@@ -44,6 +44,15 @@ def write_mcp_config() -> Path:
     return MCP_CONFIG
 
 
+ENV_KEYS = {
+    "TELEGRAM_BOT_TOKEN", "OWNER_CHAT_ID", "DEFAULT_CWD", "PROJECTS_ROOT",
+    "PERMISSION_MODE", "CLAUDE_MODEL", "CLAUDE_EFFORT", "CLAUDE_BIN",
+    "JOB_TIMEOUT_MIN", "SESSION_MAX_TOKENS", "SESSION_IDLE_MIN", "KEEP_AWAKE",
+    "STOP_NOTIFY_MIN_SECONDS", "SHOW_COST", "HOST_LABEL", "NOTIFY_IDLE",
+    "THAROS_SESSION_BRIEF",
+}
+
+
 def load_env(path: Path = ENV_PATH) -> dict[str, str]:
     values: dict[str, str] = {}
     if path.exists():
@@ -53,8 +62,8 @@ def load_env(path: Path = ENV_PATH) -> dict[str, str]:
                 continue
             key, val = line.split("=", 1)
             values[key.strip()] = val.strip().strip('"').strip("'")
-    for key in list(values):
-        if os.environ.get(key):
+    for key in ENV_KEYS | values.keys():
+        if key in os.environ:
             values[key] = os.environ[key]
     return values
 
