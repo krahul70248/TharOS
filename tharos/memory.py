@@ -124,16 +124,23 @@ def line(it: dict) -> str:
 
 def context_block(budget: int = CONTEXT_BUDGET) -> str:
     """The facts for a prompt, newest first within the budget (all of them while memory is small)."""
+    if budget <= 0:
+        return ""
     its = sorted(items(), key=lambda i: i["updated"], reverse=True)
     if not its:
         return ""
     out, used = [], 0
     for it in its:
         s = line(it)
-        if used + len(s) > budget:
+        if used + len(s) + bool(out) > budget:
             break
+        used += len(s) + bool(out)
         out.append((it.get("topic", ""), int(it["id"][1:]) if it["id"][1:].isdigit() else 0, s))
-        used += len(s) + 1
     more = len(its) - len(out)
-    tail = f"\n({more} older facts not shown: use the memory tool to search them)" if more else ""
-    return "\n".join(x[2] for x in sorted(out)) + tail
+    context = "\n".join(x[2] for x in sorted(out))
+    if more:
+        notice = f"({more} older facts not shown: use the memory tool to search them)"
+        suffix = ("\n" if context else "") + notice
+        if len(context) + len(suffix) <= budget:
+            context += suffix
+    return context

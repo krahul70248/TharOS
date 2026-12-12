@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- Fix calendar reminders losing explicit seconds when calculating the next occurrence.
+- Keep the memory context within its configured character budget, even when announcing omitted facts.
+- Preserve and safely escape URLs in Telegram Markdown links.
+
 ## Docs: 2026-12-10
 - New README: what sets TharOS apart (taking over the real desk session, questions as polls, PC control, clipboard), a comparison with typical bridges and the official Remote Control / Channels, and screenshots from the chat (`docs/images/`, names in reply quotes replaced with "You").
 - MIT license (`LICENSE`), and a Contributing section in the README.

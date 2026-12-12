@@ -28,21 +28,37 @@ def fmt_duration(seconds: float | None) -> str:
     return f"{d}d {h}h"
 
 
+def _emphasis(escaped: str) -> str:
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"__(.+?)__", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])", r"<i>\1</i>", escaped)
+    return re.sub(r"~~(.+?)~~", r"<s>\1</s>", escaped)
+
+
 def _spans(text: str) -> str:
     out = []
     for tok in re.split(r"(`[^`\n]+`)", text):
         if len(tok) >= 2 and tok.startswith("`") and tok.endswith("`"):
             out.append("<code>" + esc(tok[1:-1]) + "</code>")
             continue
+        # Protect the link's escaped attribute from later Markdown substitutions.
         e = esc(tok)
-        e = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', e)
-        e = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", e)
-        e = re.sub(r"__(.+?)__", r"<b>\1</b>", e)
-        e = re.sub(r"(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])", r"<i>\1</i>", e)
-        e = re.sub(r"~~(.+?)~~", r"<s>\1</s>", e)
+        links = []
+        marker = "\x00link"
+        while marker in e:
+            marker += "_"
+
+        def save_link(match):
+            url = html.escape(html.unescape(match[2]), quote=True)
+            links.append(f'<a href="{url}">{_emphasis(match[1])}</a>')
+            return f"{marker}{len(links) - 1}{marker}"
+
+        e = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", save_link, e)
+        e = _emphasis(e)
+        for index, link in enumerate(links):
+            e = e.replace(f"{marker}{index}{marker}", link)
         out.append(e)
     return "".join(out)
-
 
 def md_to_html(md: str) -> str:
     """Convert common Markdown to Telegram-safe HTML (headings, bold, code, links, tables)."""

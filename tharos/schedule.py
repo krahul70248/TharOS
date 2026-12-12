@@ -138,7 +138,8 @@ def next_after(item: dict, after: float) -> float | None:
         return t
     anchor = datetime.fromtimestamp(item["anchor"])
     h, mi = anchor.hour, anchor.minute
-    d = datetime.fromtimestamp(after).replace(hour=h, minute=mi, second=0, microsecond=0)
+    d = datetime.fromtimestamp(after).replace(hour=h, minute=mi, second=anchor.second,
+                                                  microsecond=anchor.microsecond)
     if rep == "monthly":
         day = anchor.day
         y, mo = d.year, d.month
